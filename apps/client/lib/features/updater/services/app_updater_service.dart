@@ -156,6 +156,41 @@ class AppUpdaterService {
     return 'powershell.exe';
   }
 
+  static String _resolveCmdExecutable() {
+    final comSpec = Platform.environment['ComSpec'];
+    if (comSpec != null && comSpec.isNotEmpty && File(comSpec).existsSync()) {
+      return comSpec;
+    }
+    final systemRoot = Platform.environment['SystemRoot'];
+    if (systemRoot != null && systemRoot.isNotEmpty) {
+      final full = p.join(systemRoot, 'System32', 'cmd.exe');
+      if (File(full).existsSync()) {
+        return full;
+      }
+    }
+    return 'cmd.exe';
+  }
+
+  /// Generates a minimal ASCII/UTF-8 (NO BOM) `.cmd` trampoline so Dart's
+  /// `ProcessStartMode.detached` gives Windows PowerShell 5.1 a valid `NUL`
+  /// stdin handle (direct detached `powershell.exe` exits silently on Windows).
+  static String buildCmdLauncherScript({
+    required String powerShellExe,
+    required String ps1Path,
+    String? consoleLogPath,
+  }) {
+    final resolvedConsoleLog =
+        consoleLogPath ??
+        p.join(Directory.systemTemp.path, 'bvdkkh_updater_console.log');
+    return [
+      '@echo off',
+      'chcp 65001 > NUL 2>&1',
+      '"$powerShellExe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "$ps1Path" < NUL >> "$resolvedConsoleLog" 2>&1',
+      r'del /f /q "%~f0" > NUL 2>&1',
+      '',
+    ].join('\r\n');
+  }
+
   Future<AppReleaseInfo?> _checkLan(String lanServerUrl, Duration timeout) async {
     final normalized = _normalizeBaseUrl(lanServerUrl);
     if (normalized.isEmpty) return null;
@@ -497,23 +532,12 @@ try {
   }
 
   \$scopeArg = if (\$isWritable) { '/CURRENTUSER' } else { '/ALLUSERS' }
-  \$argsList = @(
-    '/SP-',
-    '/VERYSILENT',
-    '/SUPPRESSMSGBOXES',
-    '/NORESTART',
-    '/NOCANCEL',
-    '/CLOSEAPPLICATIONS',
-    '/FORCECLOSEAPPLICATIONS',
-    ('/DIR="' + \$InstallDir + '"'),
-    ('/LOG="' + \$InnoLogPath + '"'),
-    \$scopeArg
-  )
-  Write-Log "Running Inno Setup (writable=\$isWritable, scope=\$scopeArg)"
+  \$innoArgString = "/SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR=`"\$InstallDir`" /LOG=`"\$InnoLogPath`" \$scopeArg"
+  Write-Log "Running Inno Setup (writable=\$isWritable, scope=\$scopeArg, args=\$innoArgString)"
   if (\$isWritable) {
-    \$proc = Start-Process -FilePath \$InstallerPath -ArgumentList \$argsList -Wait -PassThru
+    \$proc = Start-Process -FilePath \$InstallerPath -ArgumentList \$innoArgString -Wait -PassThru
   } else {
-    \$proc = Start-Process -FilePath \$InstallerPath -ArgumentList \$argsList -Verb RunAs -Wait -PassThru
+    \$proc = Start-Process -FilePath \$InstallerPath -ArgumentList \$innoArgString -Verb RunAs -Wait -PassThru
   }
   Write-Log "Inno Setup exit code: \$(\$proc.ExitCode)"
   Start-Sleep -Milliseconds 1200
@@ -618,15 +642,9 @@ try {
 
   Stop-AppInstances -TargetPid \$ParentPid -TargetInstallDir \$InstallDir
 
-  \$msiArgs = @(
-    '/i',
-    ('"' + \$MsiPath + '"'),
-    '/passive',
-    '/norestart',
-    '/L*v',
-    ('"' + \$MsiLogPath + '"')
-  )
-  \$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList \$msiArgs -Verb RunAs -Wait -PassThru
+  \$msiArgString = "/i `"\$MsiPath`" /passive /norestart /L*v `"\$MsiLogPath`""
+  Write-Log "Running msiexec \$msiArgString"
+  \$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList \$msiArgString -Verb RunAs -Wait -PassThru
   Write-Log "msiexec exit code: \$(\$proc.ExitCode)"
   if (\$proc.ExitCode -eq 0 -or \$proc.ExitCode -eq 3010) {
     Start-Sleep -Milliseconds 1000
@@ -725,17 +743,20 @@ try {
       <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)],
       flush: true,
     );
+
+    final cmdScript = buildCmdLauncherScript(
+      powerShellExe: _resolvePowerShellExecutable(),
+      ps1Path: scriptFile.path,
+    );
+    final cmdFile = File(
+      p.join(Directory.systemTemp.path, 'bvdkkh_launch_$stamp.cmd'),
+    );
+    // Write .cmd strictly WITHOUT UTF-8 BOM so cmd.exe parses `@echo off` cleanly.
+    await cmdFile.writeAsBytes(utf8.encode(cmdScript), flush: true);
+
     await _launchDetached(
-      _resolvePowerShellExecutable(),
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-WindowStyle',
-        'Hidden',
-        '-File',
-        scriptFile.path,
-      ],
+      _resolveCmdExecutable(),
+      ['/c', cmdFile.path],
     );
 
     await requestAppQuit();

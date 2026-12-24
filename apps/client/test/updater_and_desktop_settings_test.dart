@@ -300,7 +300,7 @@ void main() {
     expect(msiScript, contains('3010'));
     expect(msiScript, contains('--after-update'));
 
-    // Verify applyUpdateAndRestart routes .exe through PowerShell .ps1 and stages out of installDir
+    // Verify applyUpdateAndRestart routes .exe through cmd.exe -> PowerShell .ps1 and stages out of installDir
     String? launchedExe;
     List<String>? launchedArgs;
     var quitCalled = false;
@@ -324,13 +324,28 @@ void main() {
       },
     );
     expect(quitCalled, isTrue);
-    expect(launchedExe?.toLowerCase(), contains('powershell'));
-    final innoPs1Idx = launchedArgs!.indexOf('-File') + 1;
-    final innoPs1Path = launchedArgs![innoPs1Idx];
+    expect(launchedExe?.toLowerCase(), contains('cmd.exe'));
+    expect(launchedArgs!.first, '/c');
+    final innoCmdFile = File(launchedArgs![1]);
+    final innoCmdBytes = await innoCmdFile.readAsBytes();
+    // Ensure .cmd launcher has NO UTF-8 BOM
+    expect(innoCmdBytes.take(3).toList(), isNot(equals([0xEF, 0xBB, 0xBF])));
+    final innoCmdText = utf8.decode(innoCmdBytes);
+    expect(innoCmdText.toLowerCase(), contains('powershell.exe'));
+    expect(innoCmdText, contains('-File'));
+    expect(innoCmdText, contains('< NUL'));
+    final innoPs1Match = RegExp(r'-File "([^"]+)"').firstMatch(innoCmdText)!;
+    final innoPs1Path = innoPs1Match.group(1)!;
     final innoPs1Content = await File(innoPs1Path).readAsString();
     expect(innoPs1Content, contains('bvdkkh_pkg_'));
     expect(innoPs1Content, contains('/VERYSILENT'));
+    final innoStagedMatch = RegExp(r"\$InstallerPath = '([^']+)'").firstMatch(innoPs1Content);
+    await innoCmdFile.delete();
     await File(innoPs1Path).delete();
+    if (innoStagedMatch != null) {
+      final f = File(innoStagedMatch.group(1)!);
+      if (await f.exists()) await f.delete();
+    }
 
     // Verify applyUpdateAndRestart stages .zip out of installDir
     quitCalled = false;
@@ -345,13 +360,78 @@ void main() {
       },
     );
     expect(quitCalled, isTrue);
-    expect(launchedExe?.toLowerCase(), contains('powershell'));
-    final zipPs1Idx = launchedArgs!.indexOf('-File') + 1;
-    final zipPs1Path = launchedArgs![zipPs1Idx];
+    expect(launchedExe?.toLowerCase(), contains('cmd.exe'));
+    final zipCmdFile = File(launchedArgs![1]);
+    final zipCmdText = await zipCmdFile.readAsString();
+    final zipPs1Match = RegExp(r'-File "([^"]+)"').firstMatch(zipCmdText)!;
+    final zipPs1Path = zipPs1Match.group(1)!;
     final zipPs1Content = await File(zipPs1Path).readAsString();
     expect(zipPs1Content, contains('bvdkkh_pkg_'));
     expect(zipPs1Content, contains('robocopy'));
+    final zipStagedMatch = RegExp(r"\$ZipPath = '([^']+)'").firstMatch(zipPs1Content);
+    await zipCmdFile.delete();
     await File(zipPs1Path).delete();
+    if (zipStagedMatch != null) {
+      final f = File(zipStagedMatch.group(1)!);
+      if (await f.exists()) await f.delete();
+    }
+  });
+
+  test('detached cmd.exe launcher actually executes PowerShell script on Windows', () async {
+    if (!Platform.isWindows) return;
+    final tempDir = await Directory.systemTemp.createTemp('bvdkkh_cmd_live_');
+    addTearDown(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      try {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      } catch (_) {}
+    });
+
+    final sentinel = File(p.join(tempDir.path, 'executed.txt'));
+    final consoleLog = File(p.join(tempDir.path, 'console.log'));
+    final ps1 = File(p.join(tempDir.path, 'probe.ps1'));
+    final ps1Content = "Set-Content -Path '${sentinel.path.replaceAll("'", "''")}' -Value 'OK'";
+    await ps1.writeAsBytes(
+      <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(ps1Content)],
+      flush: true,
+    );
+
+    final psExe = p.join(
+      Platform.environment['SystemRoot'] ?? r'C:\Windows',
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    );
+    final cmdFile = File(p.join(tempDir.path, 'launch.cmd'));
+    await cmdFile.writeAsBytes(
+      utf8.encode(
+        AppUpdaterService.buildCmdLauncherScript(
+          powerShellExe: psExe,
+          ps1Path: ps1.path,
+          consoleLogPath: consoleLog.path,
+        ),
+      ),
+      flush: true,
+    );
+
+    await Process.start(
+      Platform.environment['ComSpec'] ?? 'cmd.exe',
+      ['/c', cmdFile.path],
+      workingDirectory: Directory.systemTemp.path,
+      mode: ProcessStartMode.detached,
+    );
+
+    var executed = false;
+    for (var i = 0; i < 20; i++) {
+      if (await sentinel.exists()) {
+        executed = true;
+        break;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+    expect(executed, isTrue, reason: 'detached cmd.exe -> powershell.exe < NUL must execute .ps1');
+    expect((await sentinel.readAsString()).trim(), 'OK');
   });
 
   test('default background/startup preferences are ON and invoke desktop adapter', () async {
