@@ -132,6 +132,7 @@ async fn provision_and_activate(
                 position_id,
                 visibility_scope_override: vis_override,
                 visible_department_ids_override: vis_depts,
+                storage_quota_bytes: None,
             })
             .unwrap(),
         ),

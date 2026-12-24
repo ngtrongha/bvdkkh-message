@@ -25,6 +25,10 @@ use shared_protocol::auth::{
     UpdateUserStatusRequest, UserRole, VisibilityScope,
 };
 use shared_protocol::crypto::normalize_vietnamese;
+use shared_protocol::documents::{
+    DEFAULT_STORAGE_QUOTA_BYTES, MAX_STORAGE_QUOTA_BYTES, UpdateUserStorageQuotaRequest,
+    UpdateUserStorageQuotaResponse,
+};
 use shared_protocol::org::{
     CreateDepartmentRequest, DepartmentDto, DepartmentUnitType, PresenceStatus,
     UpdateDepartmentRequest,
@@ -56,6 +60,8 @@ pub async fn list_users(
                        p.default_visibility_scope AS pos_scope,
                        p.permissions AS pos_permissions,
                        u.avatar_version,
+                       u.storage_quota_bytes,
+                       COALESCE((SELECT SUM(pd.size_bytes)::bigint FROM personal_documents pd WHERE pd.owner_id = u.id), 0) AS storage_used_bytes,
                        (SELECT COUNT(*)::int FROM user_devices dv WHERE dv.user_id = u.id AND dv.revoked_at IS NULL) AS active_devices
                 FROM users u
                 INNER JOIN departments d ON d.id = u.department_id
@@ -112,6 +118,8 @@ pub async fn list_users(
                         effective_visibility_scope,
                         avatar_version: r.get("avatar_version"),
                         presence: PresenceStatus::Offline,
+                        storage_quota_bytes: r.get::<i64, _>("storage_quota_bytes").max(0) as u64,
+                        storage_used_bytes: r.get::<i64, _>("storage_used_bytes").max(0) as u64,
                     }
                 })
                 .collect()
@@ -163,6 +171,14 @@ async fn provision_user_inner(
                 .visible_department_ids_override
                 .as_ref()
                 .map(|ids| uuid_list_to_json(ids));
+            let storage_quota_bytes = req
+                .storage_quota_bytes
+                .unwrap_or(DEFAULT_STORAGE_QUOTA_BYTES);
+            if storage_quota_bytes > MAX_STORAGE_QUOTA_BYTES {
+                return Err(AppError::BadRequest(
+                    "storage_quota_bytes exceeds maximum allowed limit".to_string(),
+                ));
+            }
 
             let mut tx = pool
                 .begin()
@@ -174,9 +190,10 @@ async fn provision_user_inner(
                 INSERT INTO users (
                     id, employee_code, full_name, full_name_normalized, title,
                     department_id, role, position_id, visibility_scope_override,
-                    visible_department_ids_override, status, must_change_password
+                    visible_department_ids_override, status, must_change_password,
+                    storage_quota_bytes
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending_activation', TRUE)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending_activation', TRUE, $11)
                 "#,
             )
             .bind(user_id)
@@ -189,6 +206,7 @@ async fn provision_user_inner(
             .bind(position_id)
             .bind(&scope_override)
             .bind(&depts_override)
+            .bind(storage_quota_bytes as i64)
             .execute(&mut *tx)
             .await
             .map_err(|e| {
@@ -366,6 +384,8 @@ pub async fn update_user(
                        p.default_visibility_scope AS pos_scope,
                        p.permissions AS pos_permissions,
                        u.avatar_version,
+                       u.storage_quota_bytes,
+                       COALESCE((SELECT SUM(pd.size_bytes)::bigint FROM personal_documents pd WHERE pd.owner_id = u.id), 0) AS storage_used_bytes,
                        (SELECT COUNT(*)::int FROM user_devices dv WHERE dv.user_id = u.id AND dv.revoked_at IS NULL) AS active_devices
                 FROM users u
                 INNER JOIN departments d ON d.id = u.department_id
@@ -425,6 +445,8 @@ pub async fn update_user(
                 effective_visibility_scope,
                 avatar_version: row.get("avatar_version"),
                 presence: PresenceStatus::Offline,
+                storage_quota_bytes: row.get::<i64, _>("storage_quota_bytes").max(0) as u64,
+                storage_used_bytes: row.get::<i64, _>("storage_used_bytes").max(0) as u64,
             }
         }
     };
@@ -447,6 +469,90 @@ pub async fn update_user(
     .await;
 
     Ok(Json(summary))
+}
+
+pub async fn update_user_storage_quota(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<UpdateUserStorageQuotaRequest>,
+) -> Result<Json<UpdateUserStorageQuotaResponse>, AppError> {
+    require_permission(&state, claims.sub, Permission::ManageUsers).await?;
+
+    if req.storage_quota_bytes > MAX_STORAGE_QUOTA_BYTES {
+        return Err(AppError::BadRequest(
+            "storage_quota_bytes exceeds maximum allowed limit (100 GiB)".to_string(),
+        ));
+    }
+
+    let (old_quota_bytes, storage_used_bytes) = match &state.store {
+        DataStore::Memory(mem) => {
+            mem.update_user_storage_quota(user_id, req.storage_quota_bytes)
+                .await?
+        }
+        DataStore::Postgres(pool) => {
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| AppError::Internal(format!("begin quota update tx failed: {e}")))?;
+
+            let old_quota: Option<i64> =
+                sqlx::query_scalar("SELECT storage_quota_bytes FROM users WHERE id = $1 FOR UPDATE")
+                    .bind(user_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("lookup user quota failed: {e}")))?;
+            let old_quota =
+                old_quota.ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+
+            sqlx::query(
+                "UPDATE users SET storage_quota_bytes = $1, updated_at = NOW() WHERE id = $2",
+            )
+            .bind(req.storage_quota_bytes as i64)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("update storage quota failed: {e}")))?;
+
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(size_bytes)::bigint, 0) FROM personal_documents WHERE owner_id = $1",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("sum used storage failed: {e}")))?;
+
+            tx.commit()
+                .await
+                .map_err(|e| AppError::Internal(format!("commit quota update failed: {e}")))?;
+
+            (old_quota.max(0) as u64, used.max(0) as u64)
+        }
+    };
+
+    let _ = record_audit_event_ex(
+        &state.store,
+        Some(claims.sub),
+        Some(claims.dev),
+        "admin.update_storage_quota",
+        shared_protocol::auth::AuditCategory::Admin,
+        shared_protocol::auth::AuditSeverity::Info,
+        shared_protocol::auth::AuditOutcome::Success,
+        "user",
+        Some(user_id),
+        serde_json::json!({
+            "old_quota_bytes": old_quota_bytes,
+            "new_quota_bytes": req.storage_quota_bytes,
+            "storage_used_bytes": storage_used_bytes,
+        }),
+    )
+    .await;
+
+    Ok(Json(UpdateUserStorageQuotaResponse {
+        user_id,
+        storage_quota_bytes: req.storage_quota_bytes,
+        storage_used_bytes,
+    }))
 }
 
 pub async fn bulk_provision_users(

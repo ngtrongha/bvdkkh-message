@@ -132,6 +132,7 @@ async fn full_hospital_realtime_auth_chat_call_and_audit_flow() {
                 position_id: None,
                 visibility_scope_override: None,
                 visible_department_ids_override: None,
+                storage_quota_bytes: None,
             })
             .unwrap(),
         ),

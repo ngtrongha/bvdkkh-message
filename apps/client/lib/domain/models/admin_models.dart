@@ -111,6 +111,8 @@ abstract class AdminStaffEntry with _$AdminStaffEntry {
     VisibilityScope effectiveVisibilityScope,
     @Default(0) int avatarVersion,
     @Default(PresenceStatus.offline) PresenceStatus presence,
+    @Default(104857600) int storageQuotaBytes,
+    @Default(0) int storageUsedBytes,
   }) = _AdminStaffEntry;
 
   factory AdminStaffEntry.fromJson(Map<String, dynamic> json) =>

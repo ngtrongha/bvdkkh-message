@@ -104,7 +104,13 @@ abstract final class MessageMediaCodec {
     if (bytes < 1024 * 1024) {
       return '${(bytes / 1024).toStringAsFixed(1)} KB';
     }
-    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    final gb = bytes / (1024 * 1024 * 1024);
+    return gb == gb.roundToDouble()
+        ? '${gb.toStringAsFixed(0)} GB'
+        : '${gb.toStringAsFixed(2)} GB';
   }
 
   static String formatDuration(int seconds) {
@@ -125,11 +131,16 @@ abstract final class MessageMediaCodec {
       'pdf' => 'application/pdf',
       'docx' =>
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'doc' => 'application/msword',
       'xlsx' =>
         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'xls' => 'application/vnd.ms-excel',
       'pptx' =>
         'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      'ppt' => 'application/vnd.ms-powerpoint',
       'zip' => 'application/zip',
+      'rar' => 'application/vnd.rar',
+      '7z' => 'application/x-7z-compressed',
       'mp4' => 'video/mp4',
       'mp3' => 'audio/mpeg',
       'm4a' || 'aac' => 'audio/mp4',

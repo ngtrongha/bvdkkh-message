@@ -229,6 +229,15 @@ impl TokenService {
     }
 }
 
+/// Returns true when the filename carries an executable/script extension blocked by policy.
+pub fn is_blocked_extension(filename: &str) -> bool {
+    Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| BLOCKED_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
 /// Blocks executable extensions and verifies real magic bytes for supported hospital files.
 pub fn validate_uploaded_file(
     filename: &str,
@@ -272,6 +281,25 @@ pub fn validate_uploaded_file(
                 "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
                 _ => "application/zip",
             }
+        }
+        "doc" | "xls" | "ppt"
+            if header_bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) =>
+        {
+            match ext.as_str() {
+                "doc" => "application/msword",
+                "xls" => "application/vnd.ms-excel",
+                _ => "application/vnd.ms-powerpoint",
+            }
+        }
+        "rar"
+            if header_bytes.len() >= 7
+                && header_bytes.starts_with(b"Rar!\x1A\x07")
+                && matches!(header_bytes[6], 0x00 | 0x01) =>
+        {
+            "application/vnd.rar"
+        }
+        "7z" if header_bytes.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) => {
+            "application/x-7z-compressed"
         }
         "mp4" if header_bytes.len() >= 8 && &header_bytes[4..8] == b"ftyp" => "video/mp4",
         "mp3"

@@ -640,6 +640,122 @@ class ChatRepository {
     return (attachmentId: attachmentId, error: null);
   }
 
+  /// Sends a message referencing an already-uploaded server attachment (zero-copy from My Document).
+  Future<void> sendExistingAttachmentMessage({
+    required String conversationId,
+    required String senderId,
+    required String senderName,
+    required String kind,
+    String? attachmentId,
+    required String fileName,
+    required String mimeType,
+    required int sizeBytes,
+    required String sha256Hex,
+    String? localPath,
+    HospitalApiClient? liveApi,
+    String? baseUrl,
+    String? accessToken,
+  }) async {
+    final body = switch (kind) {
+      'image' => MessageBody.image(
+        fileName: fileName,
+        sizeBytes: sizeBytes,
+        attachmentId: attachmentId,
+        mimeType: mimeType,
+        sha256: sha256Hex,
+        localPath: localPath,
+      ),
+      _ => MessageBody.file(
+        fileName: fileName,
+        mimeType: mimeType,
+        sizeBytes: sizeBytes,
+        attachmentId: attachmentId,
+        sha256: sha256Hex,
+        localPath: localPath,
+      ),
+    };
+
+    final wireBody = MessageMediaCodec.encodeMediaPayload(
+      attachmentId: attachmentId,
+      fileName: fileName,
+      mimeType: mimeType,
+      sizeBytes: sizeBytes,
+      sha256: sha256Hex,
+    );
+
+    final now = DateTime.now();
+    final msgId = _uuid.v4();
+    final clientMsgId = _uuid.v4();
+    final searchText = MessageMediaCodec.searchTextForBody(body);
+    final preview = MessageMediaCodec.previewTextForBody(body);
+    final normalized = _rustCore.normalizeVietnameseForSearch(searchText);
+
+    final outboxPayload = jsonEncode({
+      'event': 'send_message',
+      'payload': {
+        'conversation_id': conversationId,
+        'client_msg_id': clientMsgId,
+        'kind': kind,
+        'body': wireBody,
+        'reply_to_id': null,
+        'is_urgent': false,
+      },
+    });
+
+    await _db.insertOutgoingMessageAndQueue(
+      message: LocalMessagesCompanion.insert(
+        id: msgId,
+        conversationId: conversationId,
+        clientMsgId: clientMsgId,
+        senderId: senderId,
+        senderName: senderName,
+        seqId: const Value(0),
+        kind: kind,
+        bodyJson: jsonEncode(body.toJson()),
+        searchText: searchText,
+        searchNormalized: normalized,
+        status: DeliveryStatus.sending.name,
+        isUrgent: const Value(false),
+        createdAt: now,
+        createdAtMs: Value(now.millisecondsSinceEpoch),
+      ),
+      outboxItem: LocalOutboxQueueCompanion.insert(
+        clientMsgId: clientMsgId,
+        conversationId: conversationId,
+        payloadJson: outboxPayload,
+        createdAt: now,
+      ),
+      previewText: preview,
+      timestamp: now,
+      isUrgent: false,
+    );
+
+    if (accessToken != null && baseUrl != null) {
+      try {
+        await _rustCore.wsSendEvent(outboxPayload);
+      } catch (_) {
+        if (liveApi != null) {
+          try {
+            final serverMsg = await liveApi.sendMessageHttp(
+              baseUrl: baseUrl,
+              accessToken: accessToken,
+              conversationId: conversationId,
+              clientMsgId: clientMsgId,
+              kind: kind,
+              body: wireBody,
+            );
+            await _db.markMessageAck(
+              clientMsgId: clientMsgId,
+              seqId: serverMsg.seqId,
+              serverCreatedAt: serverMsg.createdAt,
+            );
+            await _db.removeOutboxItem(clientMsgId);
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
   Future<List<ChatMessage>> searchMessages(String query) async {
     final normalized = _rustCore.normalizeVietnameseForSearch(query);
     if (normalized.isEmpty) return const [];

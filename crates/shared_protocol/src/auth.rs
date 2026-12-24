@@ -289,6 +289,8 @@ pub struct ProvisionUserRequest {
     pub visibility_scope_override: Option<VisibilityScope>,
     #[serde(default)]
     pub visible_department_ids_override: Option<Vec<Uuid>>,
+    #[serde(default)]
+    pub storage_quota_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +358,10 @@ pub struct AdminUserSummary {
     pub avatar_version: i64,
     #[serde(default)]
     pub presence: PresenceStatus,
+    #[serde(default = "crate::documents::default_storage_quota_bytes")]
+    pub storage_quota_bytes: u64,
+    #[serde(default)]
+    pub storage_used_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

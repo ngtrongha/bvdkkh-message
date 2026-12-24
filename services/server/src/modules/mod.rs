@@ -4,6 +4,7 @@ pub mod audit;
 pub mod auth;
 pub mod call;
 pub mod chat;
+pub mod documents;
 pub mod health;
 pub mod media;
 pub mod org;

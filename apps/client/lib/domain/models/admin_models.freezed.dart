@@ -317,7 +317,7 @@ as int,
 /// @nodoc
 mixin _$AdminStaffEntry {
 
- String get id; String get employeeCode; String get fullName; String get title; String get departmentId; String get departmentName; UserRole get role; AccountStatus get status; int get activeDevices; DateTime get updatedAt; String? get positionId; String get positionName; VisibilityScope? get visibilityScopeOverride; List<String>? get visibleDepartmentIdsOverride; VisibilityScope get effectiveVisibilityScope; int get avatarVersion; PresenceStatus get presence;
+ String get id; String get employeeCode; String get fullName; String get title; String get departmentId; String get departmentName; UserRole get role; AccountStatus get status; int get activeDevices; DateTime get updatedAt; String? get positionId; String get positionName; VisibilityScope? get visibilityScopeOverride; List<String>? get visibleDepartmentIdsOverride; VisibilityScope get effectiveVisibilityScope; int get avatarVersion; PresenceStatus get presence; int get storageQuotaBytes; int get storageUsedBytes;
 /// Create a copy of AdminStaffEntry
 /// with the given fields replaced by the non-null parameter values.
 @JsonKey(includeFromJson: false, includeToJson: false)
@@ -330,16 +330,16 @@ $AdminStaffEntryCopyWith<AdminStaffEntry> get copyWith => _$AdminStaffEntryCopyW
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is AdminStaffEntry&&(identical(other.id, id) || other.id == id)&&(identical(other.employeeCode, employeeCode) || other.employeeCode == employeeCode)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.title, title) || other.title == title)&&(identical(other.departmentId, departmentId) || other.departmentId == departmentId)&&(identical(other.departmentName, departmentName) || other.departmentName == departmentName)&&(identical(other.role, role) || other.role == role)&&(identical(other.status, status) || other.status == status)&&(identical(other.activeDevices, activeDevices) || other.activeDevices == activeDevices)&&(identical(other.updatedAt, updatedAt) || other.updatedAt == updatedAt)&&(identical(other.positionId, positionId) || other.positionId == positionId)&&(identical(other.positionName, positionName) || other.positionName == positionName)&&(identical(other.visibilityScopeOverride, visibilityScopeOverride) || other.visibilityScopeOverride == visibilityScopeOverride)&&const DeepCollectionEquality().equals(other.visibleDepartmentIdsOverride, visibleDepartmentIdsOverride)&&(identical(other.effectiveVisibilityScope, effectiveVisibilityScope) || other.effectiveVisibilityScope == effectiveVisibilityScope)&&(identical(other.avatarVersion, avatarVersion) || other.avatarVersion == avatarVersion)&&(identical(other.presence, presence) || other.presence == presence));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is AdminStaffEntry&&(identical(other.id, id) || other.id == id)&&(identical(other.employeeCode, employeeCode) || other.employeeCode == employeeCode)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.title, title) || other.title == title)&&(identical(other.departmentId, departmentId) || other.departmentId == departmentId)&&(identical(other.departmentName, departmentName) || other.departmentName == departmentName)&&(identical(other.role, role) || other.role == role)&&(identical(other.status, status) || other.status == status)&&(identical(other.activeDevices, activeDevices) || other.activeDevices == activeDevices)&&(identical(other.updatedAt, updatedAt) || other.updatedAt == updatedAt)&&(identical(other.positionId, positionId) || other.positionId == positionId)&&(identical(other.positionName, positionName) || other.positionName == positionName)&&(identical(other.visibilityScopeOverride, visibilityScopeOverride) || other.visibilityScopeOverride == visibilityScopeOverride)&&const DeepCollectionEquality().equals(other.visibleDepartmentIdsOverride, visibleDepartmentIdsOverride)&&(identical(other.effectiveVisibilityScope, effectiveVisibilityScope) || other.effectiveVisibilityScope == effectiveVisibilityScope)&&(identical(other.avatarVersion, avatarVersion) || other.avatarVersion == avatarVersion)&&(identical(other.presence, presence) || other.presence == presence)&&(identical(other.storageQuotaBytes, storageQuotaBytes) || other.storageQuotaBytes == storageQuotaBytes)&&(identical(other.storageUsedBytes, storageUsedBytes) || other.storageUsedBytes == storageUsedBytes));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,employeeCode,fullName,title,departmentId,departmentName,role,status,activeDevices,updatedAt,positionId,positionName,visibilityScopeOverride,const DeepCollectionEquality().hash(visibleDepartmentIdsOverride),effectiveVisibilityScope,avatarVersion,presence);
+int get hashCode => Object.hashAll([runtimeType,id,employeeCode,fullName,title,departmentId,departmentName,role,status,activeDevices,updatedAt,positionId,positionName,visibilityScopeOverride,const DeepCollectionEquality().hash(visibleDepartmentIdsOverride),effectiveVisibilityScope,avatarVersion,presence,storageQuotaBytes,storageUsedBytes]);
 
 @override
 String toString() {
-  return 'AdminStaffEntry(id: $id, employeeCode: $employeeCode, fullName: $fullName, title: $title, departmentId: $departmentId, departmentName: $departmentName, role: $role, status: $status, activeDevices: $activeDevices, updatedAt: $updatedAt, positionId: $positionId, positionName: $positionName, visibilityScopeOverride: $visibilityScopeOverride, visibleDepartmentIdsOverride: $visibleDepartmentIdsOverride, effectiveVisibilityScope: $effectiveVisibilityScope, avatarVersion: $avatarVersion, presence: $presence)';
+  return 'AdminStaffEntry(id: $id, employeeCode: $employeeCode, fullName: $fullName, title: $title, departmentId: $departmentId, departmentName: $departmentName, role: $role, status: $status, activeDevices: $activeDevices, updatedAt: $updatedAt, positionId: $positionId, positionName: $positionName, visibilityScopeOverride: $visibilityScopeOverride, visibleDepartmentIdsOverride: $visibleDepartmentIdsOverride, effectiveVisibilityScope: $effectiveVisibilityScope, avatarVersion: $avatarVersion, presence: $presence, storageQuotaBytes: $storageQuotaBytes, storageUsedBytes: $storageUsedBytes)';
 }
 
 
@@ -350,7 +350,7 @@ abstract mixin class $AdminStaffEntryCopyWith<$Res>  {
   factory $AdminStaffEntryCopyWith(AdminStaffEntry value, $Res Function(AdminStaffEntry) _then) = _$AdminStaffEntryCopyWithImpl;
 @useResult
 $Res call({
- String id, String employeeCode, String fullName, String title, String departmentId, String departmentName, UserRole role, AccountStatus status, int activeDevices, DateTime updatedAt, String? positionId, String positionName, VisibilityScope? visibilityScopeOverride, List<String>? visibleDepartmentIdsOverride, VisibilityScope effectiveVisibilityScope, int avatarVersion, PresenceStatus presence
+ String id, String employeeCode, String fullName, String title, String departmentId, String departmentName, UserRole role, AccountStatus status, int activeDevices, DateTime updatedAt, String? positionId, String positionName, VisibilityScope? visibilityScopeOverride, List<String>? visibleDepartmentIdsOverride, VisibilityScope effectiveVisibilityScope, int avatarVersion, PresenceStatus presence, int storageQuotaBytes, int storageUsedBytes
 });
 
 
@@ -367,7 +367,7 @@ class _$AdminStaffEntryCopyWithImpl<$Res>
 
 /// Create a copy of AdminStaffEntry
 /// with the given fields replaced by the non-null parameter values.
-@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? employeeCode = null,Object? fullName = null,Object? title = null,Object? departmentId = null,Object? departmentName = null,Object? role = null,Object? status = null,Object? activeDevices = null,Object? updatedAt = null,Object? positionId = freezed,Object? positionName = null,Object? visibilityScopeOverride = freezed,Object? visibleDepartmentIdsOverride = freezed,Object? effectiveVisibilityScope = null,Object? avatarVersion = null,Object? presence = null,}) {
+@pragma('vm:prefer-inline') @override $Res call({Object? id = null,Object? employeeCode = null,Object? fullName = null,Object? title = null,Object? departmentId = null,Object? departmentName = null,Object? role = null,Object? status = null,Object? activeDevices = null,Object? updatedAt = null,Object? positionId = freezed,Object? positionName = null,Object? visibilityScopeOverride = freezed,Object? visibleDepartmentIdsOverride = freezed,Object? effectiveVisibilityScope = null,Object? avatarVersion = null,Object? presence = null,Object? storageQuotaBytes = null,Object? storageUsedBytes = null,}) {
   return _then(_self.copyWith(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,employeeCode: null == employeeCode ? _self.employeeCode : employeeCode // ignore: cast_nullable_to_non_nullable
@@ -386,7 +386,9 @@ as VisibilityScope?,visibleDepartmentIdsOverride: freezed == visibleDepartmentId
 as List<String>?,effectiveVisibilityScope: null == effectiveVisibilityScope ? _self.effectiveVisibilityScope : effectiveVisibilityScope // ignore: cast_nullable_to_non_nullable
 as VisibilityScope,avatarVersion: null == avatarVersion ? _self.avatarVersion : avatarVersion // ignore: cast_nullable_to_non_nullable
 as int,presence: null == presence ? _self.presence : presence // ignore: cast_nullable_to_non_nullable
-as PresenceStatus,
+as PresenceStatus,storageQuotaBytes: null == storageQuotaBytes ? _self.storageQuotaBytes : storageQuotaBytes // ignore: cast_nullable_to_non_nullable
+as int,storageUsedBytes: null == storageUsedBytes ? _self.storageUsedBytes : storageUsedBytes // ignore: cast_nullable_to_non_nullable
+as int,
   ));
 }
 
@@ -471,10 +473,10 @@ return $default(_that);case _:
 /// }
 /// ```
 
-@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String employeeCode,  String fullName,  String title,  String departmentId,  String departmentName,  UserRole role,  AccountStatus status,  int activeDevices,  DateTime updatedAt,  String? positionId,  String positionName,  VisibilityScope? visibilityScopeOverride,  List<String>? visibleDepartmentIdsOverride,  VisibilityScope effectiveVisibilityScope,  int avatarVersion,  PresenceStatus presence)?  $default,{required TResult orElse(),}) {final _that = this;
+@optionalTypeArgs TResult maybeWhen<TResult extends Object?>(TResult Function( String id,  String employeeCode,  String fullName,  String title,  String departmentId,  String departmentName,  UserRole role,  AccountStatus status,  int activeDevices,  DateTime updatedAt,  String? positionId,  String positionName,  VisibilityScope? visibilityScopeOverride,  List<String>? visibleDepartmentIdsOverride,  VisibilityScope effectiveVisibilityScope,  int avatarVersion,  PresenceStatus presence,  int storageQuotaBytes,  int storageUsedBytes)?  $default,{required TResult orElse(),}) {final _that = this;
 switch (_that) {
 case _AdminStaffEntry() when $default != null:
-return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.departmentId,_that.departmentName,_that.role,_that.status,_that.activeDevices,_that.updatedAt,_that.positionId,_that.positionName,_that.visibilityScopeOverride,_that.visibleDepartmentIdsOverride,_that.effectiveVisibilityScope,_that.avatarVersion,_that.presence);case _:
+return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.departmentId,_that.departmentName,_that.role,_that.status,_that.activeDevices,_that.updatedAt,_that.positionId,_that.positionName,_that.visibilityScopeOverride,_that.visibleDepartmentIdsOverride,_that.effectiveVisibilityScope,_that.avatarVersion,_that.presence,_that.storageQuotaBytes,_that.storageUsedBytes);case _:
   return orElse();
 
 }
@@ -492,10 +494,10 @@ return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.dep
 /// }
 /// ```
 
-@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String employeeCode,  String fullName,  String title,  String departmentId,  String departmentName,  UserRole role,  AccountStatus status,  int activeDevices,  DateTime updatedAt,  String? positionId,  String positionName,  VisibilityScope? visibilityScopeOverride,  List<String>? visibleDepartmentIdsOverride,  VisibilityScope effectiveVisibilityScope,  int avatarVersion,  PresenceStatus presence)  $default,) {final _that = this;
+@optionalTypeArgs TResult when<TResult extends Object?>(TResult Function( String id,  String employeeCode,  String fullName,  String title,  String departmentId,  String departmentName,  UserRole role,  AccountStatus status,  int activeDevices,  DateTime updatedAt,  String? positionId,  String positionName,  VisibilityScope? visibilityScopeOverride,  List<String>? visibleDepartmentIdsOverride,  VisibilityScope effectiveVisibilityScope,  int avatarVersion,  PresenceStatus presence,  int storageQuotaBytes,  int storageUsedBytes)  $default,) {final _that = this;
 switch (_that) {
 case _AdminStaffEntry():
-return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.departmentId,_that.departmentName,_that.role,_that.status,_that.activeDevices,_that.updatedAt,_that.positionId,_that.positionName,_that.visibilityScopeOverride,_that.visibleDepartmentIdsOverride,_that.effectiveVisibilityScope,_that.avatarVersion,_that.presence);case _:
+return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.departmentId,_that.departmentName,_that.role,_that.status,_that.activeDevices,_that.updatedAt,_that.positionId,_that.positionName,_that.visibilityScopeOverride,_that.visibleDepartmentIdsOverride,_that.effectiveVisibilityScope,_that.avatarVersion,_that.presence,_that.storageQuotaBytes,_that.storageUsedBytes);case _:
   throw StateError('Unexpected subclass');
 
 }
@@ -512,10 +514,10 @@ return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.dep
 /// }
 /// ```
 
-@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String employeeCode,  String fullName,  String title,  String departmentId,  String departmentName,  UserRole role,  AccountStatus status,  int activeDevices,  DateTime updatedAt,  String? positionId,  String positionName,  VisibilityScope? visibilityScopeOverride,  List<String>? visibleDepartmentIdsOverride,  VisibilityScope effectiveVisibilityScope,  int avatarVersion,  PresenceStatus presence)?  $default,) {final _that = this;
+@optionalTypeArgs TResult? whenOrNull<TResult extends Object?>(TResult? Function( String id,  String employeeCode,  String fullName,  String title,  String departmentId,  String departmentName,  UserRole role,  AccountStatus status,  int activeDevices,  DateTime updatedAt,  String? positionId,  String positionName,  VisibilityScope? visibilityScopeOverride,  List<String>? visibleDepartmentIdsOverride,  VisibilityScope effectiveVisibilityScope,  int avatarVersion,  PresenceStatus presence,  int storageQuotaBytes,  int storageUsedBytes)?  $default,) {final _that = this;
 switch (_that) {
 case _AdminStaffEntry() when $default != null:
-return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.departmentId,_that.departmentName,_that.role,_that.status,_that.activeDevices,_that.updatedAt,_that.positionId,_that.positionName,_that.visibilityScopeOverride,_that.visibleDepartmentIdsOverride,_that.effectiveVisibilityScope,_that.avatarVersion,_that.presence);case _:
+return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.departmentId,_that.departmentName,_that.role,_that.status,_that.activeDevices,_that.updatedAt,_that.positionId,_that.positionName,_that.visibilityScopeOverride,_that.visibleDepartmentIdsOverride,_that.effectiveVisibilityScope,_that.avatarVersion,_that.presence,_that.storageQuotaBytes,_that.storageUsedBytes);case _:
   return null;
 
 }
@@ -527,7 +529,7 @@ return $default(_that.id,_that.employeeCode,_that.fullName,_that.title,_that.dep
 @JsonSerializable()
 
 class _AdminStaffEntry implements AdminStaffEntry {
-  const _AdminStaffEntry({required this.id, required this.employeeCode, required this.fullName, required this.title, required this.departmentId, required this.departmentName, required this.role, required this.status, this.activeDevices = 0, required this.updatedAt, this.positionId, this.positionName = '', this.visibilityScopeOverride, final  List<String>? visibleDepartmentIdsOverride, this.effectiveVisibilityScope = VisibilityScope.sameDepartment, this.avatarVersion = 0, this.presence = PresenceStatus.offline}): _visibleDepartmentIdsOverride = visibleDepartmentIdsOverride;
+  const _AdminStaffEntry({required this.id, required this.employeeCode, required this.fullName, required this.title, required this.departmentId, required this.departmentName, required this.role, required this.status, this.activeDevices = 0, required this.updatedAt, this.positionId, this.positionName = '', this.visibilityScopeOverride, final  List<String>? visibleDepartmentIdsOverride, this.effectiveVisibilityScope = VisibilityScope.sameDepartment, this.avatarVersion = 0, this.presence = PresenceStatus.offline, this.storageQuotaBytes = 104857600, this.storageUsedBytes = 0}): _visibleDepartmentIdsOverride = visibleDepartmentIdsOverride;
   factory _AdminStaffEntry.fromJson(Map<String, dynamic> json) => _$AdminStaffEntryFromJson(json);
 
 @override final  String id;
@@ -555,6 +557,8 @@ class _AdminStaffEntry implements AdminStaffEntry {
 @override@JsonKey() final  VisibilityScope effectiveVisibilityScope;
 @override@JsonKey() final  int avatarVersion;
 @override@JsonKey() final  PresenceStatus presence;
+@override@JsonKey() final  int storageQuotaBytes;
+@override@JsonKey() final  int storageUsedBytes;
 
 /// Create a copy of AdminStaffEntry
 /// with the given fields replaced by the non-null parameter values.
@@ -569,16 +573,16 @@ Map<String, dynamic> toJson() {
 
 @override
 bool operator ==(Object other) {
-  return identical(this, other) || (other.runtimeType == runtimeType&&other is _AdminStaffEntry&&(identical(other.id, id) || other.id == id)&&(identical(other.employeeCode, employeeCode) || other.employeeCode == employeeCode)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.title, title) || other.title == title)&&(identical(other.departmentId, departmentId) || other.departmentId == departmentId)&&(identical(other.departmentName, departmentName) || other.departmentName == departmentName)&&(identical(other.role, role) || other.role == role)&&(identical(other.status, status) || other.status == status)&&(identical(other.activeDevices, activeDevices) || other.activeDevices == activeDevices)&&(identical(other.updatedAt, updatedAt) || other.updatedAt == updatedAt)&&(identical(other.positionId, positionId) || other.positionId == positionId)&&(identical(other.positionName, positionName) || other.positionName == positionName)&&(identical(other.visibilityScopeOverride, visibilityScopeOverride) || other.visibilityScopeOverride == visibilityScopeOverride)&&const DeepCollectionEquality().equals(other._visibleDepartmentIdsOverride, _visibleDepartmentIdsOverride)&&(identical(other.effectiveVisibilityScope, effectiveVisibilityScope) || other.effectiveVisibilityScope == effectiveVisibilityScope)&&(identical(other.avatarVersion, avatarVersion) || other.avatarVersion == avatarVersion)&&(identical(other.presence, presence) || other.presence == presence));
+  return identical(this, other) || (other.runtimeType == runtimeType&&other is _AdminStaffEntry&&(identical(other.id, id) || other.id == id)&&(identical(other.employeeCode, employeeCode) || other.employeeCode == employeeCode)&&(identical(other.fullName, fullName) || other.fullName == fullName)&&(identical(other.title, title) || other.title == title)&&(identical(other.departmentId, departmentId) || other.departmentId == departmentId)&&(identical(other.departmentName, departmentName) || other.departmentName == departmentName)&&(identical(other.role, role) || other.role == role)&&(identical(other.status, status) || other.status == status)&&(identical(other.activeDevices, activeDevices) || other.activeDevices == activeDevices)&&(identical(other.updatedAt, updatedAt) || other.updatedAt == updatedAt)&&(identical(other.positionId, positionId) || other.positionId == positionId)&&(identical(other.positionName, positionName) || other.positionName == positionName)&&(identical(other.visibilityScopeOverride, visibilityScopeOverride) || other.visibilityScopeOverride == visibilityScopeOverride)&&const DeepCollectionEquality().equals(other._visibleDepartmentIdsOverride, _visibleDepartmentIdsOverride)&&(identical(other.effectiveVisibilityScope, effectiveVisibilityScope) || other.effectiveVisibilityScope == effectiveVisibilityScope)&&(identical(other.avatarVersion, avatarVersion) || other.avatarVersion == avatarVersion)&&(identical(other.presence, presence) || other.presence == presence)&&(identical(other.storageQuotaBytes, storageQuotaBytes) || other.storageQuotaBytes == storageQuotaBytes)&&(identical(other.storageUsedBytes, storageUsedBytes) || other.storageUsedBytes == storageUsedBytes));
 }
 
 @JsonKey(includeFromJson: false, includeToJson: false)
 @override
-int get hashCode => Object.hash(runtimeType,id,employeeCode,fullName,title,departmentId,departmentName,role,status,activeDevices,updatedAt,positionId,positionName,visibilityScopeOverride,const DeepCollectionEquality().hash(_visibleDepartmentIdsOverride),effectiveVisibilityScope,avatarVersion,presence);
+int get hashCode => Object.hashAll([runtimeType,id,employeeCode,fullName,title,departmentId,departmentName,role,status,activeDevices,updatedAt,positionId,positionName,visibilityScopeOverride,const DeepCollectionEquality().hash(_visibleDepartmentIdsOverride),effectiveVisibilityScope,avatarVersion,presence,storageQuotaBytes,storageUsedBytes]);
 
 @override
 String toString() {
-  return 'AdminStaffEntry(id: $id, employeeCode: $employeeCode, fullName: $fullName, title: $title, departmentId: $departmentId, departmentName: $departmentName, role: $role, status: $status, activeDevices: $activeDevices, updatedAt: $updatedAt, positionId: $positionId, positionName: $positionName, visibilityScopeOverride: $visibilityScopeOverride, visibleDepartmentIdsOverride: $visibleDepartmentIdsOverride, effectiveVisibilityScope: $effectiveVisibilityScope, avatarVersion: $avatarVersion, presence: $presence)';
+  return 'AdminStaffEntry(id: $id, employeeCode: $employeeCode, fullName: $fullName, title: $title, departmentId: $departmentId, departmentName: $departmentName, role: $role, status: $status, activeDevices: $activeDevices, updatedAt: $updatedAt, positionId: $positionId, positionName: $positionName, visibilityScopeOverride: $visibilityScopeOverride, visibleDepartmentIdsOverride: $visibleDepartmentIdsOverride, effectiveVisibilityScope: $effectiveVisibilityScope, avatarVersion: $avatarVersion, presence: $presence, storageQuotaBytes: $storageQuotaBytes, storageUsedBytes: $storageUsedBytes)';
 }
 
 
@@ -589,7 +593,7 @@ abstract mixin class _$AdminStaffEntryCopyWith<$Res> implements $AdminStaffEntry
   factory _$AdminStaffEntryCopyWith(_AdminStaffEntry value, $Res Function(_AdminStaffEntry) _then) = __$AdminStaffEntryCopyWithImpl;
 @override @useResult
 $Res call({
- String id, String employeeCode, String fullName, String title, String departmentId, String departmentName, UserRole role, AccountStatus status, int activeDevices, DateTime updatedAt, String? positionId, String positionName, VisibilityScope? visibilityScopeOverride, List<String>? visibleDepartmentIdsOverride, VisibilityScope effectiveVisibilityScope, int avatarVersion, PresenceStatus presence
+ String id, String employeeCode, String fullName, String title, String departmentId, String departmentName, UserRole role, AccountStatus status, int activeDevices, DateTime updatedAt, String? positionId, String positionName, VisibilityScope? visibilityScopeOverride, List<String>? visibleDepartmentIdsOverride, VisibilityScope effectiveVisibilityScope, int avatarVersion, PresenceStatus presence, int storageQuotaBytes, int storageUsedBytes
 });
 
 
@@ -606,7 +610,7 @@ class __$AdminStaffEntryCopyWithImpl<$Res>
 
 /// Create a copy of AdminStaffEntry
 /// with the given fields replaced by the non-null parameter values.
-@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? employeeCode = null,Object? fullName = null,Object? title = null,Object? departmentId = null,Object? departmentName = null,Object? role = null,Object? status = null,Object? activeDevices = null,Object? updatedAt = null,Object? positionId = freezed,Object? positionName = null,Object? visibilityScopeOverride = freezed,Object? visibleDepartmentIdsOverride = freezed,Object? effectiveVisibilityScope = null,Object? avatarVersion = null,Object? presence = null,}) {
+@override @pragma('vm:prefer-inline') $Res call({Object? id = null,Object? employeeCode = null,Object? fullName = null,Object? title = null,Object? departmentId = null,Object? departmentName = null,Object? role = null,Object? status = null,Object? activeDevices = null,Object? updatedAt = null,Object? positionId = freezed,Object? positionName = null,Object? visibilityScopeOverride = freezed,Object? visibleDepartmentIdsOverride = freezed,Object? effectiveVisibilityScope = null,Object? avatarVersion = null,Object? presence = null,Object? storageQuotaBytes = null,Object? storageUsedBytes = null,}) {
   return _then(_AdminStaffEntry(
 id: null == id ? _self.id : id // ignore: cast_nullable_to_non_nullable
 as String,employeeCode: null == employeeCode ? _self.employeeCode : employeeCode // ignore: cast_nullable_to_non_nullable
@@ -625,7 +629,9 @@ as VisibilityScope?,visibleDepartmentIdsOverride: freezed == visibleDepartmentId
 as List<String>?,effectiveVisibilityScope: null == effectiveVisibilityScope ? _self.effectiveVisibilityScope : effectiveVisibilityScope // ignore: cast_nullable_to_non_nullable
 as VisibilityScope,avatarVersion: null == avatarVersion ? _self.avatarVersion : avatarVersion // ignore: cast_nullable_to_non_nullable
 as int,presence: null == presence ? _self.presence : presence // ignore: cast_nullable_to_non_nullable
-as PresenceStatus,
+as PresenceStatus,storageQuotaBytes: null == storageQuotaBytes ? _self.storageQuotaBytes : storageQuotaBytes // ignore: cast_nullable_to_non_nullable
+as int,storageUsedBytes: null == storageUsedBytes ? _self.storageUsedBytes : storageUsedBytes // ignore: cast_nullable_to_non_nullable
+as int,
   ));
 }
 

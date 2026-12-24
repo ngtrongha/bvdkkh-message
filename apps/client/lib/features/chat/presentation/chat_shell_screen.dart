@@ -24,6 +24,9 @@ import '../../auth/providers/auth_providers.dart';
 import '../../call/presentation/calls_screen.dart';
 import '../../call/presentation/incoming_call_overlay.dart';
 import '../../call/providers/call_providers.dart';
+import '../../documents/presentation/document_dialogs.dart';
+import '../../documents/presentation/my_documents_screen.dart';
+import '../../documents/providers/documents_providers.dart';
 import '../../org/presentation/org_directory_screen.dart';
 import '../../org/providers/org_providers.dart';
 import '../../settings/presentation/settings_screen.dart';
@@ -46,7 +49,7 @@ class ChatShellScreen extends HookConsumerWidget {
     final settings = ref.watch(settingsControllerProvider);
     final p = context.palette;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final navTab = useState(0); // 0=Chat, 1=Directory, 2=Calls, 3=Admin, 4=Settings
+    final navTab = useState(0); // 0=Chat, 1=Directory, 2=Calls, 3=Admin, 4=Settings, 5=Documents
     final filter = useState(_ConvFilter.all);
     final showInfoDrawer = useState(settings.showRoomInfoByDefault);
     final conversationsAsync = ref.watch(conversationsProvider);
@@ -637,6 +640,7 @@ class ChatShellScreen extends HookConsumerWidget {
       2 => const CallsScreen(),
       3 => const AdminProvisioningScreen(),
       4 => const SettingsScreen(),
+      5 => const MyDocumentsScreen(),
       _ => LayoutBuilder(
         builder: (context, constraints) {
           final canShowDrawer =
@@ -1286,6 +1290,96 @@ class ChatShellScreen extends HookConsumerWidget {
                                         ),
                                       ),
                                       IconButton(
+                                        tooltip: 'Gửi từ Tài liệu của tôi',
+                                        onPressed: isUploadingMedia.value
+                                            ? null
+                                            : () async {
+                                                final conv = activeConversation;
+                                                final user = auth.user;
+                                                if (user == null) {
+                                                  return;
+                                                }
+                                                final doc =
+                                                    await showDocumentPickerDialog(
+                                                      context: context,
+                                                    );
+                                                if (doc == null ||
+                                                    !context.mounted) {
+                                                  return;
+                                                }
+                                                isUploadingMedia.value = true;
+                                                try {
+                                                  final att = await ref
+                                                      .read(
+                                                        documentsProvider
+                                                            .notifier,
+                                                      )
+                                                      .convertToAttachment(
+                                                        doc.id,
+                                                      );
+                                                  if (att == null) {
+                                                    showChatSnack(
+                                                      'Không thể chuẩn bị tệp từ Tài liệu của tôi.',
+                                                      isError: true,
+                                                    );
+                                                    return;
+                                                  }
+                                                  final prefs = ref.read(
+                                                    appPreferencesProvider,
+                                                  );
+                                                  await ref
+                                                      .read(
+                                                        chatRepositoryProvider,
+                                                      )
+                                                      .sendExistingAttachmentMessage(
+                                                        conversationId: conv.id,
+                                                        senderId: user.id,
+                                                        senderName:
+                                                            user.fullName,
+                                                        kind: doc.isImage
+                                                            ? 'image'
+                                                            : 'file',
+                                                        attachmentId:
+                                                            att.attachmentId,
+                                                        fileName: att.fileName,
+                                                        mimeType: att.mimeType,
+                                                        sizeBytes:
+                                                            att.sizeBytes,
+                                                        sha256Hex: att.sha256,
+                                                        liveApi:
+                                                            auth.isLiveServerMode
+                                                            ? ref.read(
+                                                                hospitalApiClientProvider,
+                                                              )
+                                                            : null,
+                                                        baseUrl:
+                                                            auth.isLiveServerMode
+                                                            ? prefs.lanServerUrl
+                                                            : null,
+                                                        accessToken:
+                                                            auth.isLiveServerMode
+                                                            ? auth.accessToken
+                                                            : null,
+                                                      );
+                                                } catch (err) {
+                                                  showChatSnack(
+                                                    'Không thể gửi tệp: $err',
+                                                    isError: true,
+                                                  );
+                                                } finally {
+                                                  if (context.mounted) {
+                                                    isUploadingMedia.value =
+                                                        false;
+                                                  }
+                                                }
+                                              },
+                                        icon: Icon(
+                                          Icons.folder_outlined,
+                                          size: 18,
+                                          color: p.inkSecondary,
+                                        ),
+                                      ),
+                                      IconButton(
                                         tooltip: 'Ghi âm tin nhắn thoại',
                                         onPressed: isUploadingMedia.value
                                             ? null
@@ -1579,6 +1673,13 @@ class ChatShellScreen extends HookConsumerWidget {
                           tooltip: 'Cuộc gọi nội bộ',
                           selected: navTab.value == 2,
                           onTap: () => navTab.value = 2,
+                        ),
+                        _RailIcon(
+                          icon: Icons.folder_outlined,
+                          selectedIcon: Icons.folder_rounded,
+                          tooltip: 'Tài liệu của tôi',
+                          selected: navTab.value == 5,
+                          onTap: () => navTab.value = 5,
                         ),
                         if (isAdmin)
                           _RailIcon(

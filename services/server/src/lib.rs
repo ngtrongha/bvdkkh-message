@@ -8,7 +8,7 @@ pub mod security;
 pub mod state;
 pub mod store;
 
-use crate::modules::{admin, auth, call, chat, health, media, org, releases, users};
+use crate::modules::{admin, auth, call, chat, documents, health, media, org, releases, users};
 use crate::state::AppState;
 use axum::{
     Router,
@@ -50,6 +50,10 @@ pub fn build_router(state: AppState) -> Router {
             get(admin::list_users).post(admin::provision_user),
         )
         .route("/api/v1/admin/users/{id}", put(admin::update_user))
+        .route(
+            "/api/v1/admin/users/{id}/storage-quota",
+            put(admin::update_user_storage_quota),
+        )
         .route(
             "/api/v1/admin/users/{id}/avatar",
             put(users::admin_upload_user_avatar).delete(users::admin_delete_user_avatar),
@@ -135,6 +139,34 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/media/{id}/download",
             get(media::download_media_content),
+        )
+        // Personal cloud documents (My Document) & hierarchical folder tree
+        .route("/api/v1/documents", get(documents::get_workspace))
+        .route("/api/v1/documents/quota", get(documents::get_quota))
+        .route(
+            "/api/v1/documents/folders",
+            post(documents::create_folder),
+        )
+        .route(
+            "/api/v1/documents/folders/{id}",
+            put(documents::update_folder).delete(documents::delete_folder),
+        )
+        .route("/api/v1/documents/upload", post(documents::upload_document))
+        .route(
+            "/api/v1/documents/from-attachment",
+            post(documents::save_from_attachment),
+        )
+        .route(
+            "/api/v1/documents/{id}",
+            put(documents::update_document).delete(documents::delete_document),
+        )
+        .route(
+            "/api/v1/documents/{id}/download",
+            get(documents::download_document),
+        )
+        .route(
+            "/api/v1/documents/{id}/to-attachment",
+            post(documents::document_to_attachment),
         )
         .route("/api/v1/calls/token", post(call::request_call_token))
         .route("/api/v1/calls/history", get(call::list_call_history))

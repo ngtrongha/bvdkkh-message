@@ -10,6 +10,8 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../domain/models/message.dart';
 import '../../../domain/models/message_media_codec.dart';
+import '../../documents/presentation/document_dialogs.dart';
+import '../../documents/providers/documents_providers.dart';
 import '../providers/media_providers.dart';
 
 Future<void> showChatImagePreviewDialog({
@@ -43,6 +45,47 @@ Future<void> showChatImagePreviewDialog({
                         fontWeight: FontWeight.w500,
                       ),
                     ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      final picked = await showFolderPickerDialog(
+                        context: ctx,
+                        title: 'Lưu ảnh vào Tài liệu của tôi',
+                        confirmLabel: 'Lưu vào đây',
+                        showQuotaBanner: true,
+                      );
+                      if (picked == null || !ctx.mounted) return;
+                      final attId = attachmentId;
+                      final res = await ref
+                          .read(documentsProvider.notifier)
+                          .saveFromAttachment(
+                            attachmentId: attId ?? 'local-$fileName',
+                            folderId: picked.folderId,
+                            filename: fileName,
+                            mimeType: MessageMediaCodec.mimeFromExtension(
+                              fileName,
+                            ),
+                            sizeBytes: bytes.length,
+                            fallbackBytes: bytes,
+                          );
+                      if (!ctx.mounted) return;
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            res.error ??
+                                'Đã lưu "${res.document?.name ?? fileName}" vào Tài liệu của tôi.',
+                          ),
+                          backgroundColor:
+                              res.error != null ? AppTheme.crimsonUrgent : null,
+                        ),
+                      );
+                    },
+                    style: TextButton.styleFrom(foregroundColor: Colors.white),
+                    icon: const Icon(
+                      Icons.create_new_folder_outlined,
+                      size: 16,
+                    ),
+                    label: const Text('Lưu vào Tài liệu'),
                   ),
                   TextButton.icon(
                     onPressed: () async {
@@ -266,6 +309,46 @@ class ChatFileBubbleContent extends ConsumerWidget {
           ),
         ),
         const SizedBox(width: 8),
+        IconButton(
+          tooltip: 'Lưu vào Tài liệu của tôi',
+          onPressed: () async {
+            final picked = await showFolderPickerDialog(
+              context: context,
+              title: 'Lưu "${body.fileName}" vào Tài liệu của tôi',
+              confirmLabel: 'Lưu vào đây',
+              showQuotaBanner: true,
+            );
+            if (picked == null || !context.mounted) return;
+            Uint8List? fallbackBytes;
+            if (body.localPath != null && await File(body.localPath!).exists()) {
+              fallbackBytes = await File(body.localPath!).readAsBytes();
+            }
+            if (!context.mounted) return;
+            final res = await ref
+                .read(documentsProvider.notifier)
+                .saveFromAttachment(
+                  attachmentId: body.attachmentId ?? 'local-${body.fileName}',
+                  folderId: picked.folderId,
+                  filename: body.fileName,
+                  mimeType: body.mimeType,
+                  sizeBytes: body.sizeBytes,
+                  fallbackBytes: fallbackBytes,
+                );
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(
+                  res.error ??
+                      'Đã lưu "${res.document?.name ?? body.fileName}" vào Tài liệu của tôi.',
+                ),
+                backgroundColor:
+                    res.error != null ? AppTheme.crimsonUrgent : null,
+              ),
+            );
+          },
+          color: fg,
+          icon: const Icon(Icons.create_new_folder_outlined, size: 18),
+        ),
         IconButton(
           tooltip: 'Tải xuống tệp',
           onPressed: () async {

@@ -7,6 +7,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../../domain/models/admin_models.dart';
 import '../../../domain/models/department.dart';
+import '../../../domain/models/document_models.dart';
 import '../../../domain/models/staff_user.dart';
 import '../../auth/providers/auth_providers.dart';
 import '../../chat/providers/chat_providers.dart';
@@ -597,6 +598,7 @@ class AdminUsersController extends Notifier<List<AdminStaffEntry>> {
     String positionName = '',
     VisibilityScope? visibilityScopeOverride,
     List<String>? visibleDepartmentIdsOverride,
+    int? storageQuotaBytes,
   }) async {
     final auth = ref.read(authControllerProvider);
     if (auth.isLiveServerMode && auth.accessToken != null) {
@@ -614,6 +616,7 @@ class AdminUsersController extends Notifier<List<AdminStaffEntry>> {
             positionId: positionId,
             visibilityScopeOverride: visibilityScopeOverride,
             visibleDepartmentIdsOverride: visibleDepartmentIdsOverride,
+            storageQuotaBytes: storageQuotaBytes,
           );
       if (ref.mounted) {
         await refreshFromServer();
@@ -641,6 +644,8 @@ class AdminUsersController extends Notifier<List<AdminStaffEntry>> {
       visibleDepartmentIdsOverride: visibleDepartmentIdsOverride,
       effectiveVisibilityScope:
           visibilityScopeOverride ?? VisibilityScope.sameDepartment,
+      storageQuotaBytes: storageQuotaBytes ?? kDefaultStorageQuotaBytes,
+      storageUsedBytes: 0,
     );
     state = [entry, ...state];
     ref
@@ -656,6 +661,52 @@ class AdminUsersController extends Notifier<List<AdminStaffEntry>> {
       activationCode: activationCode,
       expiresAt: DateTime.now().add(const Duration(hours: 24)),
     );
+  }
+
+  Future<void> updateUserStorageQuota({
+    required String userId,
+    required int storageQuotaBytes,
+  }) async {
+    final auth = ref.read(authControllerProvider);
+    if (auth.isLiveServerMode && auth.accessToken != null) {
+      final prefs = ref.read(appPreferencesProvider);
+      final res = await ref
+          .read(hospitalApiClientProvider)
+          .adminUpdateUserStorageQuota(
+            baseUrl: prefs.lanServerUrl,
+            accessToken: auth.accessToken!,
+            userId: userId,
+            storageQuotaBytes: storageQuotaBytes,
+          );
+      if (!ref.mounted) return;
+      state = [
+        for (final u in state)
+          if (u.id == userId)
+            u.copyWith(
+              storageQuotaBytes: res.storageQuotaBytes,
+              storageUsedBytes: res.storageUsedBytes,
+            )
+          else
+            u,
+      ];
+      return;
+    }
+
+    state = [
+      for (final u in state)
+        if (u.id == userId)
+          u.copyWith(storageQuotaBytes: storageQuotaBytes)
+        else
+          u,
+    ];
+    ref
+        .read(auditLogsProvider.notifier)
+        .append(
+          action: 'admin.update_storage_quota',
+          targetType: 'user',
+          metadata:
+              '{"user_id":"$userId","new_quota_bytes":$storageQuotaBytes}',
+        );
   }
 
   Future<void> updateUser({

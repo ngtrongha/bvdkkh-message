@@ -9,6 +9,7 @@ import '../../../core/widgets/hospital_brand_widgets.dart';
 import '../../../data/remote/hospital_api_client.dart';
 import '../../../domain/models/admin_models.dart';
 import '../../../domain/models/department.dart';
+import '../../../domain/models/message_media_codec.dart';
 import '../../../domain/models/staff_user.dart';
 import '../../auth/providers/auth_providers.dart';
 import '../../chat/providers/chat_providers.dart';
@@ -55,6 +56,141 @@ List<_AdminDeptNode> _buildDeptTree(List<Department> departments) {
 }
 
 enum _AdminTab { users, departments, positions, auditLogs }
+
+/// Opens the Admin dialog to adjust a staff account's My Document storage quota.
+Future<int?> showAdminStorageQuotaDialog({
+  required BuildContext context,
+  required AdminStaffEntry user,
+}) {
+  return showDialog<int>(
+    context: context,
+    builder: (_) => _AdminStorageQuotaDialog(user: user),
+  );
+}
+
+class _AdminStorageQuotaDialog extends HookWidget {
+  const _AdminStorageQuotaDialog({required this.user});
+
+  final AdminStaffEntry user;
+
+  @override
+  Widget build(BuildContext context) {
+    const presetsMb = <int>[100, 250, 500, 1024, 2048, 5120];
+    final currentMb = (user.storageQuotaBytes / (1024 * 1024)).round();
+    final controller = useTextEditingController(text: '$currentMb');
+    final inputText = useState('$currentMb');
+    final errorText = useState<String?>(null);
+
+    final p = context.palette;
+    final parsedMb = int.tryParse(inputText.value.trim()) ?? -1;
+    final newBytes = parsedMb >= 0 ? parsedMb * 1024 * 1024 : -1;
+    final belowUsed = newBytes >= 0 && newBytes < user.storageUsedBytes;
+
+    return AlertDialog(
+      title: Text('Cấu hình dung lượng (${user.employeeCode})'),
+      content: SizedBox(
+        width: 440,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              user.fullName,
+              style: TextStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color: p.inkPrimary,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Đang sử dụng: ${MessageMediaCodec.formatBytes(user.storageUsedBytes)} / ${MessageMediaCodec.formatBytes(user.storageQuotaBytes)}',
+              style: AppTheme.tabular(
+                TextStyle(fontSize: 12, color: p.inkSecondary),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              'Chọn nhanh hạn mức',
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: p.inkSecondary,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final mb in presetsMb)
+                  ChoiceChip(
+                    label: Text(
+                      mb >= 1024 ? '${mb ~/ 1024} GB' : '$mb MB',
+                      style: AppTheme.tabular(const TextStyle(fontSize: 12)),
+                    ),
+                    selected: parsedMb == mb,
+                    onSelected: (_) {
+                      controller.text = '$mb';
+                      inputText.value = '$mb';
+                      errorText.value = null;
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: controller,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              onChanged: (v) {
+                inputText.value = v;
+                errorText.value = null;
+              },
+              decoration: InputDecoration(
+                labelText: 'Hạn mức tùy chỉnh (MB)',
+                helperText: 'Mặc định 100 MB, tối đa 102400 MB (100 GB)',
+                errorText: errorText.value,
+              ),
+            ),
+            if (belowUsed) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: p.amberSoft,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: p.amberBorder),
+                ),
+                child: Text(
+                  'Hạn mức mới thấp hơn mức đang dùng. Tệp cũ sẽ được giữ nguyên, tài khoản chỉ bị chặn tải thêm tệp mới.',
+                  style: TextStyle(fontSize: 12, color: p.amberInk),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Hủy'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final mb = int.tryParse(controller.text.trim());
+            if (mb == null || mb < 0 || mb > 102400) {
+              errorText.value = 'Vui lòng nhập số MB từ 0 đến 102400.';
+              return;
+            }
+            Navigator.of(context).pop(mb * 1024 * 1024);
+          },
+          child: const Text('Lưu hạn mức'),
+        ),
+      ],
+    );
+  }
+}
 
 class AdminProvisioningScreen extends HookConsumerWidget {
   const AdminProvisioningScreen({super.key});
@@ -197,6 +333,11 @@ class AdminProvisioningScreen extends HookConsumerWidget {
       final titleController = TextEditingController(
         text: existing?.title ?? 'Bác sĩ điều trị',
       );
+      final quotaMbController = TextEditingController(
+        text: existing == null
+            ? '100'
+            : '${(existing.storageQuotaBytes / (1024 * 1024)).round()}',
+      );
       var selectedRole = existing?.role ?? UserRole.doctor;
       var selectedDept = departments.isNotEmpty
           ? departments.firstWhere(
@@ -242,6 +383,18 @@ class AdminProvisioningScreen extends HookConsumerWidget {
                           decoration: const InputDecoration(
                             labelText: 'Mã nhân viên',
                             hintText: 'VD: BS0199',
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: quotaMbController,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: [
+                            FilteringTextInputFormatter.digitsOnly,
+                          ],
+                          decoration: const InputDecoration(
+                            labelText: 'Hạn mức tài liệu (MB)',
+                            hintText: 'Mặc định: 100',
                           ),
                         ),
                         const SizedBox(height: 12),
@@ -524,6 +677,8 @@ class AdminProvisioningScreen extends HookConsumerWidget {
                           ? selectedVisibleDeptIds.toList()
                           : null;
                       if (existing == null) {
+                        final quotaMb =
+                            int.tryParse(quotaMbController.text.trim()) ?? 100;
                         final created = await ref
                             .read(adminUsersProvider.notifier)
                             .provisionUser(
@@ -537,6 +692,10 @@ class AdminProvisioningScreen extends HookConsumerWidget {
                               positionName: posName,
                               visibilityScopeOverride: scopeOverride,
                               visibleDepartmentIdsOverride: overrideIds,
+                              storageQuotaBytes: quotaMb
+                                  .clamp(0, 102400) *
+                                  1024 *
+                                  1024,
                             );
                         if (ctx.mounted) Navigator.of(ctx).pop(created);
                       } else {
@@ -576,6 +735,7 @@ class AdminProvisioningScreen extends HookConsumerWidget {
       empController.dispose();
       nameController.dispose();
       titleController.dispose();
+      quotaMbController.dispose();
 
       if (result != null) {
         await showActivationCodeDialog(result);
@@ -940,7 +1100,46 @@ class AdminProvisioningScreen extends HookConsumerWidget {
                             HospitalMetaTag(
                               label: scopeBadge,
                             ),
+                            HospitalMetaTag(
+                              label:
+                                  'Tài liệu: ${MessageMediaCodec.formatBytes(u.storageUsedBytes)} / ${MessageMediaCodec.formatBytes(u.storageQuotaBytes)}',
+                              dotColor: u.storageQuotaBytes > 0 &&
+                                      u.storageUsedBytes > u.storageQuotaBytes
+                                  ? AppTheme.crimsonUrgent
+                                  : (u.storageQuotaBytes > 0 &&
+                                          u.storageUsedBytes /
+                                                  u.storageQuotaBytes >=
+                                              0.8
+                                      ? AppTheme.dutyAmber
+                                      : p.primary),
+                            ),
                           ],
+                        ),
+                        const SizedBox(height: 6),
+                        SizedBox(
+                          width: 220,
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(3),
+                            child: LinearProgressIndicator(
+                              value: u.storageQuotaBytes > 0
+                                  ? (u.storageUsedBytes / u.storageQuotaBytes)
+                                      .clamp(0.0, 1.0)
+                                  : (u.storageUsedBytes > 0 ? 1.0 : 0.0),
+                              minHeight: 4,
+                              backgroundColor: p.border,
+                              valueColor: AlwaysStoppedAnimation<Color>(
+                                u.storageQuotaBytes > 0 &&
+                                        u.storageUsedBytes > u.storageQuotaBytes
+                                    ? AppTheme.crimsonUrgent
+                                    : (u.storageQuotaBytes > 0 &&
+                                            u.storageUsedBytes /
+                                                    u.storageQuotaBytes >=
+                                                0.8
+                                        ? AppTheme.dutyAmber
+                                        : p.primary),
+                              ),
+                            ),
+                          ),
                         ),
                       ],
                     ),
@@ -951,6 +1150,30 @@ class AdminProvisioningScreen extends HookConsumerWidget {
                     runSpacing: 8,
                     alignment: WrapAlignment.end,
                     children: [
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final newBytes = await showAdminStorageQuotaDialog(
+                            context: context,
+                            user: u,
+                          );
+                          if (newBytes == null) return;
+                          try {
+                            await ref
+                                .read(adminUsersProvider.notifier)
+                                .updateUserStorageQuota(
+                                  userId: u.id,
+                                  storageQuotaBytes: newBytes,
+                                );
+                            notify(
+                              'Đã cập nhật dung lượng cho ${u.employeeCode}: ${MessageMediaCodec.formatBytes(newBytes)}.',
+                            );
+                          } on HospitalApiException catch (err) {
+                            notify(err.message, isError: true);
+                          }
+                        },
+                        icon: const Icon(Icons.storage_outlined, size: 15),
+                        label: const Text('Dung lượng'),
+                      ),
                       OutlinedButton(
                         onPressed: () => showUserDialog(existing: u),
                         child: const Text('Sửa'),

@@ -101,6 +101,9 @@ _AdminStaffEntry _$AdminStaffEntryFromJson(Map<String, dynamic> json) =>
       presence:
           $enumDecodeNullable(_$PresenceStatusEnumMap, json['presence']) ??
           PresenceStatus.offline,
+      storageQuotaBytes:
+          (json['storageQuotaBytes'] as num?)?.toInt() ?? 104857600,
+      storageUsedBytes: (json['storageUsedBytes'] as num?)?.toInt() ?? 0,
     );
 
 Map<String, dynamic> _$AdminStaffEntryToJson(_AdminStaffEntry instance) =>
@@ -124,6 +127,8 @@ Map<String, dynamic> _$AdminStaffEntryToJson(_AdminStaffEntry instance) =>
           _$VisibilityScopeEnumMap[instance.effectiveVisibilityScope]!,
       'avatarVersion': instance.avatarVersion,
       'presence': _$PresenceStatusEnumMap[instance.presence]!,
+      'storageQuotaBytes': instance.storageQuotaBytes,
+      'storageUsedBytes': instance.storageUsedBytes,
     };
 
 const _$UserRoleEnumMap = {

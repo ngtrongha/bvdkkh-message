@@ -21,6 +21,8 @@ pub enum AppError {
     #[error("{0}")]
     PayloadTooLarge(String),
     #[error("{0}")]
+    StorageQuotaExceeded(String),
+    #[error("{0}")]
     TooManyRequests(String),
     #[error("{0}")]
     ServiceUnavailable(String),
@@ -59,6 +61,11 @@ impl IntoResponse for AppError {
             Self::PayloadTooLarge(msg) => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", msg.as_str())
             }
+            Self::StorageQuotaExceeded(msg) => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                "storage_quota_exceeded",
+                msg.as_str(),
+            ),
             Self::TooManyRequests(msg) => {
                 tracing::warn!(request_id = ?request_id, code = "too_many_requests", error = %msg, "request rate limited");
                 (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg.as_str())

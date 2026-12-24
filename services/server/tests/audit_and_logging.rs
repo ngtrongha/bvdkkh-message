@@ -177,6 +177,7 @@ async fn audit_chain_search_security_events_verify_and_export() {
                 position_id: None,
                 visibility_scope_override: None,
                 visible_department_ids_override: None,
+                storage_quota_bytes: None,
             })
             .unwrap(),
         ),

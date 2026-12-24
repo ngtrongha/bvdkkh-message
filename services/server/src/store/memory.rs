@@ -13,6 +13,10 @@ use shared_protocol::auth::{
     VisibilityScope,
 };
 use shared_protocol::crypto::{EnvelopePayload, normalize_vietnamese};
+use shared_protocol::documents::{
+    DEFAULT_STORAGE_QUOTA_BYTES, MAX_FOLDER_DEPTH, MAX_STORAGE_QUOTA_BYTES, PersonalDocumentDto,
+    PersonalFolderDto, StorageQuotaDto,
+};
 use shared_protocol::messaging::{
     ConversationMemberDto, ConversationSummaryDto, ConversationType, MessageKind,
     MessageReactionDto, SyncMessageItem,
@@ -45,6 +49,35 @@ pub struct StoredUser {
     pub presence_preference: PresenceStatus,
     pub status: AccountStatus,
     pub must_change_password: bool,
+    pub storage_quota_bytes: u64,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct StoredPersonalFolder {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub name: String,
+    pub name_normalized: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub struct StoredPersonalDocument {
+    pub id: Uuid,
+    pub owner_id: Uuid,
+    pub folder_id: Option<Uuid>,
+    pub name: String,
+    pub name_normalized: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub object_key: String,
+    pub scan_status: String,
+    pub source_attachment_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -144,6 +177,9 @@ struct MemoryDb {
     messages: Vec<StoredMessage>,
     reactions: HashSet<(Uuid, Uuid, String)>,
     attachments: HashMap<Uuid, StoredAttachment>,
+    personal_folders: HashMap<Uuid, StoredPersonalFolder>,
+    personal_documents: HashMap<Uuid, StoredPersonalDocument>,
+    object_blobs: HashMap<String, Vec<u8>>,
     call_sessions: HashMap<String, StoredCallSession>,
     audit_logs: Vec<AuditLogDto>,
 }
@@ -307,6 +343,7 @@ impl MemoryStore {
             presence_preference: PresenceStatus::Online,
             status: AccountStatus::Active,
             must_change_password: false,
+            storage_quota_bytes: DEFAULT_STORAGE_QUOTA_BYTES,
             updated_at: now,
         };
         db.employee_code_index
@@ -808,6 +845,13 @@ impl MemoryStore {
         let expires_at =
             now + Duration::hours(i64::from(req.activation_ttl_hours.unwrap_or(24).clamp(1, 168)));
 
+        let quota_bytes = req.storage_quota_bytes.unwrap_or(DEFAULT_STORAGE_QUOTA_BYTES);
+        if quota_bytes > MAX_STORAGE_QUOTA_BYTES {
+            return Err(AppError::BadRequest(
+                "storage_quota_bytes exceeds maximum allowed limit".to_string(),
+            ));
+        }
+
         let user = StoredUser {
             id: user_id,
             employee_code: employee_code.clone(),
@@ -826,6 +870,7 @@ impl MemoryStore {
             presence_preference: PresenceStatus::Online,
             status: AccountStatus::PendingActivation,
             must_change_password: true,
+            storage_quota_bytes: quota_bytes,
             updated_at: now,
         };
         db.employee_code_index.insert(employee_code.clone(), user_id);
@@ -934,6 +979,12 @@ impl MemoryStore {
             .values()
             .filter(|d| d.user_id == u.id && d.revoked_at.is_none())
             .count() as u32;
+        let storage_used_bytes: u64 = db
+            .personal_documents
+            .values()
+            .filter(|doc| doc.owner_id == u.id)
+            .map(|doc| doc.size_bytes)
+            .sum();
         AdminUserSummary {
             id: u.id,
             employee_code: u.employee_code.clone(),
@@ -952,6 +1003,8 @@ impl MemoryStore {
             effective_visibility_scope,
             avatar_version: u.avatar_version,
             presence: PresenceStatus::Offline,
+            storage_quota_bytes: u.storage_quota_bytes,
+            storage_used_bytes,
         }
     }
 
@@ -2274,11 +2327,17 @@ impl MemoryStore {
         data: Option<Vec<u8>>,
     ) {
         let mut db = self.inner.write().await;
-        if let Some(a) = db.attachments.get_mut(&id) {
+        let obj_key = if let Some(a) = db.attachments.get_mut(&id) {
             a.scan_status = scan_status.to_string();
             if data.is_some() {
-                a.data = data;
+                a.data = data.clone();
             }
+            Some(a.object_key.clone())
+        } else {
+            None
+        };
+        if let (Some(key), Some(bytes)) = (obj_key, data) {
+            db.object_blobs.insert(key, bytes);
         }
     }
 
@@ -2306,6 +2365,10 @@ impl MemoryStore {
         let db = self.inner.read().await;
         let a = db.attachments.get(&id)?;
         let _ = (a.id, a.message_id, a.conversation_id);
+        let data = a
+            .data
+            .clone()
+            .or_else(|| db.object_blobs.get(&a.object_key).cloned());
         Some((
             a.uploader_id,
             a.original_filename.clone(),
@@ -2314,8 +2377,567 @@ impl MemoryStore {
             a.sha256.clone(),
             a.object_key.clone(),
             a.scan_status.clone(),
-            a.data.clone(),
+            data,
         ))
+    }
+
+    // --- Personal Documents & Storage Quota (My Document) ---
+
+    fn compute_quota_locked(db: &MemoryDb, owner_id: Uuid) -> StorageQuotaDto {
+        let quota_bytes = db
+            .users
+            .get(&owner_id)
+            .map(|u| u.storage_quota_bytes)
+            .unwrap_or(DEFAULT_STORAGE_QUOTA_BYTES);
+        let mut used_bytes = 0u64;
+        let mut file_count = 0u64;
+        for doc in db.personal_documents.values() {
+            if doc.owner_id == owner_id {
+                used_bytes = used_bytes.saturating_add(doc.size_bytes);
+                file_count += 1;
+            }
+        }
+        let folder_count = db
+            .personal_folders
+            .values()
+            .filter(|f| f.owner_id == owner_id)
+            .count() as u64;
+        StorageQuotaDto {
+            used_bytes,
+            quota_bytes,
+            file_count,
+            folder_count,
+        }
+    }
+
+    fn folder_depth_locked(db: &MemoryDb, owner_id: Uuid, mut folder_id: Uuid) -> usize {
+        let mut depth = 0usize;
+        let mut seen = HashSet::new();
+        while let Some(f) = db.personal_folders.get(&folder_id) {
+            if f.owner_id != owner_id || !seen.insert(folder_id) {
+                break;
+            }
+            depth += 1;
+            match f.parent_id {
+                Some(pid) => folder_id = pid,
+                None => break,
+            }
+        }
+        depth
+    }
+
+    fn subtree_height_locked(db: &MemoryDb, owner_id: Uuid, root_id: Uuid) -> usize {
+        fn dfs(db: &MemoryDb, owner_id: Uuid, id: Uuid, visited: &mut HashSet<Uuid>) -> usize {
+            if !visited.insert(id) {
+                return 0;
+            }
+            let max_child = db
+                .personal_folders
+                .values()
+                .filter(|f| f.owner_id == owner_id && f.parent_id == Some(id))
+                .map(|f| dfs(db, owner_id, f.id, visited))
+                .max()
+                .unwrap_or(0);
+            1 + max_child
+        }
+        let mut visited = HashSet::new();
+        dfs(db, owner_id, root_id, &mut visited)
+    }
+
+    fn is_object_key_referenced(db: &MemoryDb, key: &str) -> bool {
+        db.personal_documents.values().any(|d| d.object_key == key)
+            || db.attachments.values().any(|a| a.object_key == key)
+    }
+
+    fn folder_to_dto(f: &StoredPersonalFolder) -> PersonalFolderDto {
+        PersonalFolderDto {
+            id: f.id,
+            parent_id: f.parent_id,
+            name: f.name.clone(),
+            created_at: f.created_at,
+            updated_at: f.updated_at,
+        }
+    }
+
+    fn document_to_dto(d: &StoredPersonalDocument) -> PersonalDocumentDto {
+        PersonalDocumentDto {
+            id: d.id,
+            folder_id: d.folder_id,
+            name: d.name.clone(),
+            mime_type: d.mime_type.clone(),
+            size_bytes: d.size_bytes,
+            sha256: d.sha256.clone(),
+            scan_status: d.scan_status.clone(),
+            source_attachment_id: d.source_attachment_id,
+            created_at: d.created_at,
+            updated_at: d.updated_at,
+        }
+    }
+
+    pub async fn update_user_storage_quota(
+        &self,
+        user_id: Uuid,
+        new_quota_bytes: u64,
+    ) -> Result<(u64, u64), AppError> {
+        let mut db = self.inner.write().await;
+        let old_quota = {
+            let user = db
+                .users
+                .get_mut(&user_id)
+                .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+            let old = user.storage_quota_bytes;
+            user.storage_quota_bytes = new_quota_bytes;
+            user.updated_at = Utc::now();
+            old
+        };
+        let used_bytes: u64 = db
+            .personal_documents
+            .values()
+            .filter(|d| d.owner_id == user_id)
+            .map(|d| d.size_bytes)
+            .sum();
+        Ok((old_quota, used_bytes))
+    }
+
+    pub async fn get_storage_quota(&self, owner_id: Uuid) -> StorageQuotaDto {
+        let db = self.inner.read().await;
+        Self::compute_quota_locked(&db, owner_id)
+    }
+
+    pub async fn get_documents_workspace(
+        &self,
+        owner_id: Uuid,
+        query: Option<&str>,
+    ) -> (StorageQuotaDto, Vec<PersonalFolderDto>, Vec<PersonalDocumentDto>) {
+        let db = self.inner.read().await;
+        let quota = Self::compute_quota_locked(&db, owner_id);
+        let mut folders: Vec<PersonalFolderDto> = db
+            .personal_folders
+            .values()
+            .filter(|f| f.owner_id == owner_id)
+            .map(Self::folder_to_dto)
+            .collect();
+        folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+        let norm_q = query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_vietnamese);
+        let mut documents: Vec<PersonalDocumentDto> = db
+            .personal_documents
+            .values()
+            .filter(|d| d.owner_id == owner_id)
+            .filter(|d| match &norm_q {
+                Some(q) => d.name_normalized.contains(q.as_str()),
+                None => true,
+            })
+            .map(Self::document_to_dto)
+            .collect();
+        documents.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        (quota, folders, documents)
+    }
+
+    pub async fn create_personal_folder(
+        &self,
+        owner_id: Uuid,
+        parent_id: Option<Uuid>,
+        name: &str,
+    ) -> Result<PersonalFolderDto, AppError> {
+        let mut db = self.inner.write().await;
+        if let Some(pid) = parent_id {
+            let parent = db
+                .personal_folders
+                .get(&pid)
+                .ok_or_else(|| AppError::NotFound("Parent folder not found".to_string()))?;
+            if parent.owner_id != owner_id {
+                return Err(AppError::NotFound("Parent folder not found".to_string()));
+            }
+            if Self::folder_depth_locked(&db, owner_id, pid) >= MAX_FOLDER_DEPTH {
+                return Err(AppError::BadRequest(format!(
+                    "Maximum folder nesting depth ({MAX_FOLDER_DEPTH}) exceeded"
+                )));
+            }
+        }
+        let lower_name = name.to_lowercase();
+        let dup = db.personal_folders.values().any(|f| {
+            f.owner_id == owner_id
+                && f.parent_id == parent_id
+                && f.name.to_lowercase() == lower_name
+        });
+        if dup {
+            return Err(AppError::Conflict(
+                "A folder with this name already exists here".to_string(),
+            ));
+        }
+
+        let now = Utc::now();
+        let folder = StoredPersonalFolder {
+            id: Uuid::now_v7(),
+            owner_id,
+            parent_id,
+            name: name.to_string(),
+            name_normalized: normalize_vietnamese(name),
+            created_at: now,
+            updated_at: now,
+        };
+        let dto = Self::folder_to_dto(&folder);
+        db.personal_folders.insert(folder.id, folder);
+        Ok(dto)
+    }
+
+    pub async fn update_personal_folder(
+        &self,
+        owner_id: Uuid,
+        folder_id: Uuid,
+        name: &str,
+        parent_id: Option<Uuid>,
+    ) -> Result<PersonalFolderDto, AppError> {
+        let mut db = self.inner.write().await;
+        let exists = db
+            .personal_folders
+            .get(&folder_id)
+            .map(|f| f.owner_id == owner_id)
+            .unwrap_or(false);
+        if !exists {
+            return Err(AppError::NotFound("Folder not found".to_string()));
+        }
+
+        if let Some(pid) = parent_id {
+            if pid == folder_id {
+                return Err(AppError::BadRequest(
+                    "Cannot move a folder into itself".to_string(),
+                ));
+            }
+            let parent = db
+                .personal_folders
+                .get(&pid)
+                .ok_or_else(|| AppError::NotFound("Target folder not found".to_string()))?;
+            if parent.owner_id != owner_id {
+                return Err(AppError::NotFound("Target folder not found".to_string()));
+            }
+            // Cycle check: walk up from target parent
+            let mut cursor = Some(pid);
+            let mut seen = HashSet::new();
+            while let Some(cur) = cursor {
+                if cur == folder_id {
+                    return Err(AppError::BadRequest(
+                        "Cannot move a folder into one of its subfolders".to_string(),
+                    ));
+                }
+                if !seen.insert(cur) {
+                    break;
+                }
+                cursor = db.personal_folders.get(&cur).and_then(|f| f.parent_id);
+            }
+            let parent_depth = Self::folder_depth_locked(&db, owner_id, pid);
+            let subtree_h = Self::subtree_height_locked(&db, owner_id, folder_id);
+            if parent_depth + subtree_h > MAX_FOLDER_DEPTH {
+                return Err(AppError::BadRequest(format!(
+                    "Moving folder exceeds maximum nesting depth ({MAX_FOLDER_DEPTH})"
+                )));
+            }
+        }
+
+        let lower_name = name.to_lowercase();
+        let dup = db.personal_folders.values().any(|f| {
+            f.owner_id == owner_id
+                && f.id != folder_id
+                && f.parent_id == parent_id
+                && f.name.to_lowercase() == lower_name
+        });
+        if dup {
+            return Err(AppError::Conflict(
+                "A folder with this name already exists here".to_string(),
+            ));
+        }
+
+        let f = db.personal_folders.get_mut(&folder_id).expect("checked");
+        f.name = name.to_string();
+        f.name_normalized = normalize_vietnamese(name);
+        f.parent_id = parent_id;
+        f.updated_at = Utc::now();
+        Ok(Self::folder_to_dto(f))
+    }
+
+    pub async fn delete_personal_folder(
+        &self,
+        owner_id: Uuid,
+        folder_id: Uuid,
+    ) -> Result<(Vec<String>, StorageQuotaDto), AppError> {
+        let mut db = self.inner.write().await;
+        let exists = db
+            .personal_folders
+            .get(&folder_id)
+            .map(|f| f.owner_id == owner_id)
+            .unwrap_or(false);
+        if !exists {
+            return Err(AppError::NotFound("Folder not found".to_string()));
+        }
+
+        // Collect subtree folder IDs via BFS
+        let mut to_remove_folders = vec![folder_id];
+        let mut idx = 0;
+        while idx < to_remove_folders.len() {
+            let cur = to_remove_folders[idx];
+            idx += 1;
+            let children: Vec<Uuid> = db
+                .personal_folders
+                .values()
+                .filter(|f| f.owner_id == owner_id && f.parent_id == Some(cur))
+                .map(|f| f.id)
+                .collect();
+            to_remove_folders.extend(children);
+        }
+        let folder_set: HashSet<Uuid> = to_remove_folders.iter().copied().collect();
+
+        let doc_ids: Vec<Uuid> = db
+            .personal_documents
+            .values()
+            .filter(|d| {
+                d.owner_id == owner_id
+                    && d.folder_id.map(|fid| folder_set.contains(&fid)).unwrap_or(false)
+            })
+            .map(|d| d.id)
+            .collect();
+        let mut candidate_keys = HashSet::new();
+        for did in doc_ids {
+            if let Some(d) = db.personal_documents.remove(&did) {
+                candidate_keys.insert(d.object_key);
+            }
+        }
+        for fid in to_remove_folders {
+            db.personal_folders.remove(&fid);
+        }
+
+        let mut unreferenced_keys = Vec::new();
+        for key in candidate_keys {
+            if !Self::is_object_key_referenced(&db, &key) {
+                db.object_blobs.remove(&key);
+                unreferenced_keys.push(key);
+            }
+        }
+
+        let quota = Self::compute_quota_locked(&db, owner_id);
+        Ok((unreferenced_keys, quota))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_personal_document(
+        &self,
+        owner_id: Uuid,
+        doc_id: Uuid,
+        folder_id: Option<Uuid>,
+        name: &str,
+        mime_type: &str,
+        size_bytes: u64,
+        sha256: &str,
+        object_key: &str,
+        scan_status: &str,
+        source_attachment_id: Option<Uuid>,
+        fallback_bytes: Option<Vec<u8>>,
+    ) -> Result<PersonalDocumentDto, AppError> {
+        let mut db = self.inner.write().await;
+        if let Some(fid) = folder_id {
+            let ok = db
+                .personal_folders
+                .get(&fid)
+                .map(|f| f.owner_id == owner_id)
+                .unwrap_or(false);
+            if !ok {
+                return Err(AppError::NotFound("Folder not found".to_string()));
+            }
+        }
+
+        let quota = Self::compute_quota_locked(&db, owner_id);
+        if quota.used_bytes.saturating_add(size_bytes) > quota.quota_bytes {
+            return Err(AppError::StorageQuotaExceeded(format!(
+                "Vượt hạn mức dung lượng lưu trữ ({} + {} > {} bytes)",
+                quota.used_bytes, size_bytes, quota.quota_bytes
+            )));
+        }
+
+        if let Some(bytes) = fallback_bytes {
+            db.object_blobs.insert(object_key.to_string(), bytes);
+        }
+
+        let now = Utc::now();
+        let doc = StoredPersonalDocument {
+            id: doc_id,
+            owner_id,
+            folder_id,
+            name: name.to_string(),
+            name_normalized: normalize_vietnamese(name),
+            mime_type: mime_type.to_string(),
+            size_bytes,
+            sha256: sha256.to_string(),
+            object_key: object_key.to_string(),
+            scan_status: scan_status.to_string(),
+            source_attachment_id,
+            created_at: now,
+            updated_at: now,
+        };
+        let dto = Self::document_to_dto(&doc);
+        db.personal_documents.insert(doc.id, doc);
+        Ok(dto)
+    }
+
+    pub async fn ensure_document_quota_and_folder(
+        &self,
+        owner_id: Uuid,
+        folder_id: Option<Uuid>,
+        incoming_bytes: u64,
+    ) -> Result<(), AppError> {
+        let db = self.inner.read().await;
+        if let Some(fid) = folder_id {
+            let ok = db
+                .personal_folders
+                .get(&fid)
+                .map(|f| f.owner_id == owner_id)
+                .unwrap_or(false);
+            if !ok {
+                return Err(AppError::NotFound("Folder not found".to_string()));
+            }
+        }
+        let quota = Self::compute_quota_locked(&db, owner_id);
+        if quota.used_bytes.saturating_add(incoming_bytes) > quota.quota_bytes {
+            return Err(AppError::StorageQuotaExceeded(format!(
+                "Vượt hạn mức dung lượng lưu trữ ({} + {} > {} bytes)",
+                quota.used_bytes, incoming_bytes, quota.quota_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn update_personal_document(
+        &self,
+        owner_id: Uuid,
+        doc_id: Uuid,
+        name: &str,
+        folder_id: Option<Uuid>,
+    ) -> Result<PersonalDocumentDto, AppError> {
+        let mut db = self.inner.write().await;
+        let exists = db
+            .personal_documents
+            .get(&doc_id)
+            .map(|d| d.owner_id == owner_id)
+            .unwrap_or(false);
+        if !exists {
+            return Err(AppError::NotFound("Document not found".to_string()));
+        }
+        if let Some(fid) = folder_id {
+            let ok = db
+                .personal_folders
+                .get(&fid)
+                .map(|f| f.owner_id == owner_id)
+                .unwrap_or(false);
+            if !ok {
+                return Err(AppError::NotFound("Target folder not found".to_string()));
+            }
+        }
+        let d = db.personal_documents.get_mut(&doc_id).expect("checked");
+        d.name = name.to_string();
+        d.name_normalized = normalize_vietnamese(name);
+        d.folder_id = folder_id;
+        d.updated_at = Utc::now();
+        Ok(Self::document_to_dto(d))
+    }
+
+    pub async fn delete_personal_document(
+        &self,
+        owner_id: Uuid,
+        doc_id: Uuid,
+    ) -> Result<(Option<String>, StorageQuotaDto), AppError> {
+        let mut db = self.inner.write().await;
+        let belongs = db
+            .personal_documents
+            .get(&doc_id)
+            .map(|d| d.owner_id == owner_id)
+            .unwrap_or(false);
+        if !belongs {
+            return Err(AppError::NotFound("Document not found".to_string()));
+        }
+        let removed = db.personal_documents.remove(&doc_id).expect("checked");
+        let unreferenced = if !Self::is_object_key_referenced(&db, &removed.object_key) {
+            db.object_blobs.remove(&removed.object_key);
+            Some(removed.object_key)
+        } else {
+            None
+        };
+        let quota = Self::compute_quota_locked(&db, owner_id);
+        Ok((unreferenced, quota))
+    }
+
+    pub async fn get_personal_document_for_download(
+        &self,
+        owner_id: Uuid,
+        doc_id: Uuid,
+    ) -> Result<(PersonalDocumentDto, String, Option<Vec<u8>>), AppError> {
+        let db = self.inner.read().await;
+        let d = db
+            .personal_documents
+            .get(&doc_id)
+            .ok_or_else(|| AppError::NotFound("Document not found".to_string()))?;
+        if d.owner_id != owner_id {
+            return Err(AppError::NotFound("Document not found".to_string()));
+        }
+        let bytes = db.object_blobs.get(&d.object_key).cloned().or_else(|| {
+            db.attachments
+                .values()
+                .find(|a| a.object_key == d.object_key && a.data.is_some())
+                .and_then(|a| a.data.clone())
+        });
+        Ok((Self::document_to_dto(d), d.object_key.clone(), bytes))
+    }
+
+    pub async fn create_attachment_from_document(
+        &self,
+        owner_id: Uuid,
+        doc_id: Uuid,
+    ) -> Result<(Uuid, PersonalDocumentDto), AppError> {
+        let mut db = self.inner.write().await;
+        let doc = db
+            .personal_documents
+            .get(&doc_id)
+            .ok_or_else(|| AppError::NotFound("Document not found".to_string()))?
+            .clone();
+        if doc.owner_id != owner_id {
+            return Err(AppError::NotFound("Document not found".to_string()));
+        }
+        if doc.scan_status == "infected" {
+            return Err(AppError::Forbidden(
+                "This file was flagged as infected and cannot be shared".to_string(),
+            ));
+        }
+
+        let att_id = Uuid::now_v7();
+        let data = db.object_blobs.get(&doc.object_key).cloned().or_else(|| {
+            db.attachments
+                .values()
+                .find(|a| a.object_key == doc.object_key && a.data.is_some())
+                .and_then(|a| a.data.clone())
+        });
+        if let Some(bytes) = &data {
+            db.object_blobs
+                .entry(doc.object_key.clone())
+                .or_insert_with(|| bytes.clone());
+        }
+        db.attachments.insert(
+            att_id,
+            StoredAttachment {
+                id: att_id,
+                uploader_id: owner_id,
+                original_filename: doc.name.clone(),
+                mime_type: doc.mime_type.clone(),
+                size_bytes: doc.size_bytes,
+                sha256: doc.sha256.clone(),
+                object_key: doc.object_key.clone(),
+                scan_status: doc.scan_status.clone(),
+                data,
+                message_id: None,
+                conversation_id: None,
+            },
+        );
+        Ok((att_id, Self::document_to_dto(&doc)))
     }
 
     pub async fn upsert_call_session(
