@@ -16,6 +16,7 @@ Future<String?> showCreateConversationDialog({
   required WidgetRef ref,
   required List<StaffUser> staff,
   String? currentUserId,
+  Set<String> initialSelectedUserIds = const <String>{},
 }) {
   return showDialog<String>(
     context: context,
@@ -23,6 +24,7 @@ Future<String?> showCreateConversationDialog({
       ref: ref,
       staff: staff,
       currentUserId: currentUserId,
+      initialSelectedUserIds: initialSelectedUserIds,
     ),
   );
 }
@@ -48,11 +50,13 @@ class _CreateConversationDialog extends StatefulWidget {
     required this.ref,
     required this.staff,
     this.currentUserId,
+    this.initialSelectedUserIds = const <String>{},
   });
 
   final WidgetRef ref;
   final List<StaffUser> staff;
   final String? currentUserId;
+  final Set<String> initialSelectedUserIds;
 
   @override
   State<_CreateConversationDialog> createState() =>
@@ -67,6 +71,16 @@ class _CreateConversationDialogState extends State<_CreateConversationDialog> {
   bool _isE2ee = false;
   bool _submitting = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    for (final id in widget.initialSelectedUserIds) {
+      if (id.isNotEmpty && id != widget.currentUserId) {
+        _selectedIds.add(id);
+      }
+    }
+  }
 
   @override
   void dispose() {

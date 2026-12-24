@@ -118,6 +118,12 @@ class AuthController extends Notifier<AuthSession> {
       if (!ref.mounted) return;
       if (message.senderId == state.user?.id) return;
       final settings = ref.read(settingsControllerProvider);
+      final isMuted = ref
+          .read(appPreferencesProvider)
+          .isConversationMuted(message.conversationId);
+      if (isMuted && !(message.isUrgent && settings.urgentBypassMute)) {
+        return;
+      }
       final sound = ref.read(soundAlertServiceProvider);
       final notify = ref.read(desktopNotificationServiceProvider);
       if (message.isUrgent) {

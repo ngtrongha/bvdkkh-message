@@ -32,6 +32,7 @@ import '../../updater/presentation/update_ready_banner.dart';
 import '../providers/chat_providers.dart';
 import '../providers/media_providers.dart';
 import 'chat_media_widgets.dart';
+import 'conversation_info_panel.dart';
 import 'create_conversation_dialog.dart';
 
 enum _ConvFilter { all, unread, department, urgent }
@@ -511,7 +512,9 @@ class ChatShellScreen extends HookConsumerWidget {
       }
     }
 
-    Future<void> openCreateConversationDialog() async {
+    Future<void> openCreateConversationDialog({
+      Set<String> initialSelectedUserIds = const <String>{},
+    }) async {
       final staffNow =
           ref.read(staffDirectoryProvider).value ?? const <StaffUser>[];
       final createdId = await showCreateConversationDialog(
@@ -519,6 +522,7 @@ class ChatShellScreen extends HookConsumerWidget {
         ref: ref,
         staff: staffNow,
         currentUserId: auth.user?.id,
+        initialSelectedUserIds: initialSelectedUserIds,
       );
       if (createdId != null) {
         ref.read(selectedConversationIdProvider.notifier).select(createdId);
@@ -1494,11 +1498,19 @@ class ChatShellScreen extends HookConsumerWidget {
               ),
               if (activeConversation != null && canShowDrawer) ...[
                 const VerticalDivider(width: 1),
-                _RoomInfoDrawer(
+                ConversationInfoPanel(
                   conversation: activeConversation,
                   enterToSend: settings.enterToSend,
                   staffList: staffList,
+                  width: constraints.maxWidth >= 1320 ? 320 : 296,
                   onNotify: showChatSnack,
+                  onFocusSearch: () => searchFocus.requestFocus(),
+                  onCreateGroupWithPeer: (peerId) =>
+                      openCreateConversationDialog(
+                        initialSelectedUserIds: {
+                          if (peerId != null && peerId.isNotEmpty) peerId,
+                        },
+                      ),
                 ),
               ],
             ],
@@ -1937,11 +1949,15 @@ class _ConversationHeader extends ConsumerWidget {
                         color: p.leafGreenDot,
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        conversation.isE2ee ? 'E2EE' : 'AES-256-GCM',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: p.inkMuted,
+                      Flexible(
+                        child: Text(
+                          conversation.isE2ee ? 'E2EE' : 'AES-256-GCM',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: p.inkMuted,
+                          ),
                         ),
                       ),
                     ],
@@ -1957,13 +1973,17 @@ class _ConversationHeader extends ConsumerWidget {
                         color: p.leafGreenDot,
                       ),
                       const SizedBox(width: 4),
-                      Text(
-                        conversation.isE2ee
-                            ? 'Mã hóa đầu cuối E2EE (Phòng bí mật)'
-                            : 'TLS 1.3 nội bộ • AES-256-GCM',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: p.inkMuted,
+                      Flexible(
+                        child: Text(
+                          conversation.isE2ee
+                              ? 'Mã hóa đầu cuối E2EE (Phòng bí mật)'
+                              : 'TLS 1.3 nội bộ • AES-256-GCM',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: p.inkMuted,
+                          ),
                         ),
                       ),
                     ],
@@ -2035,376 +2055,6 @@ class _ConversationHeader extends ConsumerWidget {
           ),
         ],
       ),
-    );
-  }
-}
-
-class _RoomInfoDrawer extends HookConsumerWidget {
-  const _RoomInfoDrawer({
-    required this.conversation,
-    required this.enterToSend,
-    required this.staffList,
-    required this.onNotify,
-  });
-
-  final Conversation conversation;
-  final bool enterToSend;
-  final List<StaffUser> staffList;
-  final void Function(String message, {bool isError}) onNotify;
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final p = context.palette;
-    final auth = ref.watch(authControllerProvider);
-    final prefs = ref.watch(appPreferencesProvider);
-    final membersState = useState<List<ConversationMemberInfo>>(const []);
-    final loadingMembers = useState(false);
-    final isGroupLike = conversation.type != ConversationType.direct;
-
-    Future<void> loadMembers() async {
-      if (!isGroupLike || !auth.isLiveServerMode || auth.accessToken == null) {
-        membersState.value = const [];
-        return;
-      }
-      loadingMembers.value = true;
-      try {
-        final list = await ref
-            .read(hospitalApiClientProvider)
-            .fetchConversationMembers(
-              baseUrl: prefs.lanServerUrl,
-              accessToken: auth.accessToken!,
-              conversationId: conversation.id,
-            );
-        if (context.mounted) {
-          membersState.value = list;
-        }
-      } catch (_) {
-        if (context.mounted) membersState.value = const [];
-      } finally {
-        if (context.mounted) loadingMembers.value = false;
-      }
-    }
-
-    useEffect(() {
-      unawaited(loadMembers());
-      return null;
-    }, [conversation.id, auth.isLiveServerMode, auth.accessToken]);
-
-    final myMember = membersState.value
-        .where((m) => m.userId == auth.user?.id)
-        .firstOrNull;
-    final canRemoveOthers =
-        auth.user?.role == UserRole.admin || myMember?.memberRole == 'owner';
-
-    final typeLabel = switch (conversation.type) {
-      ConversationType.department => 'Nhóm Khoa / Phòng',
-      ConversationType.group => 'Nhóm hội chẩn',
-      ConversationType.secretE2ee => 'Chat bí mật E2EE',
-      ConversationType.direct => 'Trao đổi cá nhân',
-    };
-
-    return SizedBox(
-      width: 280,
-      child: ColoredBox(
-        color: p.surface,
-        child: ListView(
-          padding: const EdgeInsets.all(20),
-          children: [
-            const HospitalTricolorBar(width: 48, height: 3),
-            const SizedBox(height: 12),
-            Text(
-              conversation.title,
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w600,
-                color: p.inkPrimary,
-              ),
-            ),
-            const SizedBox(height: 4),
-            Text(
-              typeLabel,
-              style: TextStyle(
-                fontSize: 12,
-                color: p.inkSecondary,
-              ),
-            ),
-            if (isGroupLike) ...[
-              const SizedBox(height: 20),
-              const Divider(),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      auth.isLiveServerMode
-                          ? 'Thành viên (${membersState.value.length})'
-                          : 'Thành viên phòng',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: p.inkSecondary,
-                      ),
-                    ),
-                  ),
-                  if (auth.isLiveServerMode && auth.accessToken != null)
-                    TextButton.icon(
-                      key: const Key('drawer_add_members_btn'),
-                      style: TextButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        visualDensity: VisualDensity.compact,
-                      ),
-                      onPressed: () async {
-                        final excluded = <String>{
-                          if (auth.user != null) auth.user!.id,
-                          ...membersState.value.map((m) => m.userId),
-                        };
-                        final picked = await showAddMembersDialog(
-                          context: context,
-                          staff: staffList,
-                          excludedUserIds: excluded,
-                        );
-                        if (picked == null ||
-                            picked.isEmpty ||
-                            !context.mounted) {
-                          return;
-                        }
-                        try {
-                          final updated = await ref
-                              .read(hospitalApiClientProvider)
-                              .addConversationMembers(
-                                baseUrl: prefs.lanServerUrl,
-                                accessToken: auth.accessToken!,
-                                conversationId: conversation.id,
-                                memberIds: picked,
-                              );
-                          if (context.mounted) {
-                            membersState.value = updated;
-                          }
-                          onNotify('Đã thêm ${picked.length} thành viên.');
-                        } on HospitalApiException catch (err) {
-                          onNotify(err.message, isError: true);
-                        }
-                      },
-                      icon: const Icon(Icons.person_add_outlined, size: 16),
-                      label: const Text('Thêm'),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              if (!auth.isLiveServerMode)
-                Text(
-                  'Kết nối máy chủ LAN để thêm/xóa thành viên nhóm.',
-                  style: TextStyle(fontSize: 12, color: p.inkMuted),
-                )
-              else if (loadingMembers.value)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Center(
-                    child: SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  ),
-                )
-              else
-                for (final member in membersState.value)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      children: [
-                        StaffAvatarWidget(
-                          userId: member.userId,
-                          fullName: member.fullName,
-                          avatarVersion: member.avatarVersion,
-                          size: 28,
-                          presence: member.presence,
-                          borderRadius: 6,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                member.fullName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
-                                  color: p.inkPrimary,
-                                ),
-                              ),
-                              if (member.memberRole == 'owner')
-                                Text(
-                                  'Trưởng nhóm',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: p.primary,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                        if (canRemoveOthers && member.userId != auth.user?.id)
-                          IconButton(
-                            tooltip: 'Xóa khỏi nhóm',
-                            iconSize: 16,
-                            visualDensity: VisualDensity.compact,
-                            onPressed: () async {
-                              try {
-                                final updated = await ref
-                                    .read(hospitalApiClientProvider)
-                                    .removeConversationMember(
-                                      baseUrl: prefs.lanServerUrl,
-                                      accessToken: auth.accessToken!,
-                                      conversationId: conversation.id,
-                                      userId: member.userId,
-                                    );
-                                if (context.mounted) {
-                                  membersState.value = updated;
-                                }
-                                onNotify(
-                                  'Đã xóa ${member.fullName} khỏi nhóm.',
-                                );
-                              } on HospitalApiException catch (err) {
-                                onNotify(err.message, isError: true);
-                              }
-                            },
-                            icon: Icon(
-                              Icons.person_remove_outlined,
-                              color: p.crimsonInk,
-                            ),
-                          ),
-                      ],
-                    ),
-                  ),
-              if (auth.isLiveServerMode && auth.user != null) ...[
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor: p.crimsonInk,
-                    side: BorderSide(color: p.crimsonBorder),
-                  ),
-                  onPressed: () async {
-                    try {
-                      await ref
-                          .read(hospitalApiClientProvider)
-                          .removeConversationMember(
-                            baseUrl: prefs.lanServerUrl,
-                            accessToken: auth.accessToken!,
-                            conversationId: conversation.id,
-                            userId: auth.user!.id,
-                          );
-                      await ref
-                          .read(chatRepositoryProvider)
-                          .deleteLocalConversation(conversation.id);
-                      ref
-                          .read(selectedConversationIdProvider.notifier)
-                          .select('');
-                      onNotify('Đã rời khỏi nhóm.');
-                    } on HospitalApiException catch (err) {
-                      onNotify(err.message, isError: true);
-                    }
-                  },
-                  icon: const Icon(Icons.exit_to_app_outlined, size: 16),
-                  label: const Text('Rời khỏi nhóm'),
-                ),
-              ],
-            ],
-            const SizedBox(height: 20),
-            const Divider(),
-            const SizedBox(height: 16),
-            Text(
-              'Bảo mật kênh',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: p.inkSecondary,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: p.leafGreenSoft,
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: p.leafGreenBorder),
-              ),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(
-                    Icons.verified_user_outlined,
-                    size: 16,
-                    color: p.leafGreenInk,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      conversation.isE2ee
-                          ? 'Mã hóa đầu cuối E2EE trên thiết bị đầu cuối'
-                          : 'Mã hóa Envelope AES-256-GCM & TLS 1.3 nội bộ',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: p.inkPrimary,
-                        height: 1.4,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              'Phím tắt máy tính',
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: p.inkSecondary,
-              ),
-            ),
-            const SizedBox(height: 12),
-            const _ShortcutRow(label: 'Tìm tin nhắn', shortcut: 'Ctrl+K'),
-            const SizedBox(height: 8),
-            const _ShortcutRow(label: 'Cài đặt ứng dụng', shortcut: 'Ctrl+,'),
-            const SizedBox(height: 8),
-            const _ShortcutRow(label: 'Khóa nhanh màn hình', shortcut: 'Ctrl+L'),
-            const SizedBox(height: 8),
-            _ShortcutRow(
-              label: 'Gửi tin nhắn',
-              shortcut: enterToSend ? 'Enter' : 'Ctrl+Enter',
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _ShortcutRow extends StatelessWidget {
-  const _ShortcutRow({required this.label, required this.shortcut});
-
-  final String label;
-  final String shortcut;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.palette;
-    return Row(
-      children: [
-        Expanded(
-          child: Text(
-            label,
-            style: TextStyle(fontSize: 12, color: p.inkSecondary),
-          ),
-        ),
-        KeycapBadge(shortcut),
-      ],
     );
   }
 }

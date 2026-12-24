@@ -74,3 +74,24 @@ final searchResultsProvider = FutureProvider<List<ChatMessage>>((ref) async {
   if (query.trim().isEmpty) return const [];
   return ref.watch(chatRepositoryProvider).searchMessages(query);
 });
+
+class MutedConversationsNotifier extends Notifier<Set<String>> {
+  @override
+  Set<String> build() => ref.watch(appPreferencesProvider).mutedConversationIds;
+
+  Future<bool> toggle(String conversationId) async {
+    final prefs = ref.read(appPreferencesProvider);
+    final nextMuted = !state.contains(conversationId);
+    await prefs.setConversationMuted(conversationId, nextMuted);
+    if (!ref.mounted) return nextMuted;
+    state = nextMuted
+        ? {...state, conversationId}
+        : state.where((id) => id != conversationId).toSet();
+    return nextMuted;
+  }
+}
+
+final mutedConversationsProvider =
+    NotifierProvider<MutedConversationsNotifier, Set<String>>(
+      MutedConversationsNotifier.new,
+    );

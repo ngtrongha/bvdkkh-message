@@ -12,6 +12,82 @@ import '../../../domain/models/message.dart';
 import '../../../domain/models/message_media_codec.dart';
 import '../providers/media_providers.dart';
 
+Future<void> showChatImagePreviewDialog({
+  required BuildContext context,
+  required WidgetRef ref,
+  required Uint8List bytes,
+  required String fileName,
+  String? attachmentId,
+  String? localPath,
+}) {
+  return showDialog<void>(
+    context: context,
+    builder: (ctx) => Dialog(
+      backgroundColor: AppTheme.railNavy,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 920, maxHeight: 720),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      fileName,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      final saved = await ref
+                          .read(mediaCacheProvider.notifier)
+                          .saveAttachmentToDisk(
+                            suggestedName: fileName,
+                            attachmentId: attachmentId,
+                            localPath: localPath,
+                          );
+                      if (!ctx.mounted) return;
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            saved != null
+                                ? 'Đã lưu ảnh: $saved'
+                                : 'Chưa lưu ảnh.',
+                          ),
+                        ),
+                      );
+                    },
+                    style: TextButton.styleFrom(foregroundColor: Colors.white),
+                    icon: const Icon(Icons.download_outlined, size: 16),
+                    label: const Text('Lưu ảnh'),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    color: Colors.white,
+                    icon: const Icon(Icons.close_outlined, size: 18),
+                  ),
+                ],
+              ),
+            ),
+            Flexible(
+              child: InteractiveViewer(
+                child: Image.memory(bytes, fit: BoxFit.contain),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 class ChatImageBubbleContent extends HookConsumerWidget {
   const ChatImageBubbleContent({
     super.key,
@@ -56,76 +132,13 @@ class ChatImageBubbleContent extends HookConsumerWidget {
 
     void openPreview() {
       if (bytes == null) return;
-      showDialog<void>(
+      showChatImagePreviewDialog(
         context: context,
-        builder: (ctx) => Dialog(
-          backgroundColor: AppTheme.railNavy,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 920, maxHeight: 720),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 12,
-                  ),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          body.fileName,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                      TextButton.icon(
-                        onPressed: () async {
-                          final saved = await ref
-                              .read(mediaCacheProvider.notifier)
-                              .saveAttachmentToDisk(
-                                suggestedName: body.fileName,
-                                attachmentId: body.attachmentId,
-                                localPath: body.localPath,
-                              );
-                          if (!ctx.mounted) return;
-                          ScaffoldMessenger.of(ctx).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                saved != null
-                                    ? 'Đã lưu ảnh: $saved'
-                                    : 'Chưa lưu ảnh.',
-                              ),
-                            ),
-                          );
-                        },
-                        style: TextButton.styleFrom(
-                          foregroundColor: Colors.white,
-                        ),
-                        icon: const Icon(Icons.download_outlined, size: 16),
-                        label: const Text('Lưu ảnh'),
-                      ),
-                      IconButton(
-                        onPressed: () => Navigator.of(ctx).pop(),
-                        color: Colors.white,
-                        icon: const Icon(Icons.close_outlined, size: 18),
-                      ),
-                    ],
-                  ),
-                ),
-                Flexible(
-                  child: InteractiveViewer(
-                    child: Image.memory(bytes, fit: BoxFit.contain),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
+        ref: ref,
+        bytes: bytes,
+        fileName: body.fileName,
+        attachmentId: body.attachmentId,
+        localPath: body.localPath,
       );
     }
 

@@ -21,6 +21,7 @@ class AppPreferences {
   static const String _lanServerUrlKey = 'lan_server_url';
   static const String _deviceIdKey = 'device_id';
   static const String _draftPrefix = 'draft_';
+  static const String _mutedConvPrefix = 'muted_conv_';
 
   // Appearance & messaging
   static const String _themeModeKey = 'theme_mode';
@@ -450,6 +451,23 @@ class AppPreferences {
   }
 
   // Drafts & maintenance
+  bool isConversationMuted(String conversationId) =>
+      _box.get('$_mutedConvPrefix$conversationId', defaultValue: false) as bool;
+
+  Future<void> setConversationMuted(String conversationId, bool muted) {
+    final key = '$_mutedConvPrefix$conversationId';
+    if (!muted) {
+      return _box.delete(key);
+    }
+    return _box.put(key, true);
+  }
+
+  Set<String> get mutedConversationIds => _box.keys
+      .whereType<String>()
+      .where((k) => k.startsWith(_mutedConvPrefix) && _box.get(k) == true)
+      .map((k) => k.substring(_mutedConvPrefix.length))
+      .toSet();
+
   String getDraft(String conversationId) =>
       _box.get('$_draftPrefix$conversationId', defaultValue: '') as String;
 
@@ -899,6 +917,25 @@ class MemoryAppPreferences implements AppPreferences {
     _data.remove('saved_session_is_live');
     _data.remove('saved_session_user_json');
   }
+
+  @override
+  bool isConversationMuted(String conversationId) =>
+      (_data['muted_conv_$conversationId'] as bool?) ?? false;
+
+  @override
+  Future<void> setConversationMuted(String conversationId, bool muted) async {
+    if (!muted) {
+      _data.remove('muted_conv_$conversationId');
+    } else {
+      _data['muted_conv_$conversationId'] = true;
+    }
+  }
+
+  @override
+  Set<String> get mutedConversationIds => _data.keys
+      .where((k) => k.startsWith('muted_conv_') && _data[k] == true)
+      .map((k) => k.substring('muted_conv_'.length))
+      .toSet();
 
   @override
   String getDraft(String conversationId) =>
