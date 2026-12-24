@@ -134,8 +134,26 @@ class AppUpdaterService {
     await Process.start(
       executable,
       arguments,
+      workingDirectory: Directory.systemTemp.path,
       mode: ProcessStartMode.detached,
     );
+  }
+
+  static String _resolvePowerShellExecutable() {
+    final systemRoot = Platform.environment['SystemRoot'];
+    if (systemRoot != null && systemRoot.isNotEmpty) {
+      final full = p.join(
+        systemRoot,
+        'System32',
+        'WindowsPowerShell',
+        'v1.0',
+        'powershell.exe',
+      );
+      if (File(full).existsSync()) {
+        return full;
+      }
+    }
+    return 'powershell.exe';
   }
 
   Future<AppReleaseInfo?> _checkLan(String lanServerUrl, Duration timeout) async {
@@ -380,36 +398,187 @@ class AppUpdaterService {
     return (file: savedFile, sha256: actualHash);
   }
 
+  static String _psQuote(String s) => s.replaceAll("'", "''");
+
+  static String _psCommonHelpers() => r'''
+function Write-Log {
+  param([string]$Message)
+  $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+  try {
+    Add-Content -Path $LogPath -Value "[$ts] $Message" -Encoding UTF8 -ErrorAction SilentlyContinue
+  } catch {}
+}
+
+function Stop-AppInstances {
+  param([int]$TargetPid, [string]$TargetInstallDir)
+  for ($i = 0; $i -lt 20; $i++) {
+    if (-not (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  $stillAlive = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
+  if ($stillAlive) {
+    Write-Log "Parent PID $TargetPid still running after 10s; forcing stop."
+    Stop-Process -Id $TargetPid -Force -ErrorAction SilentlyContinue
+  }
+  $normDir = $TargetInstallDir.TrimEnd('\')
+  Get-Process -Name 'BVDKKH-Message' -ErrorAction SilentlyContinue | ForEach-Object {
+    $procPath = $null
+    try { $procPath = $_.Path } catch {}
+    if ($procPath -and $procPath.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+      Write-Log "Stopping lingering instance PID $($_.Id) at $procPath"
+      Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+  }
+  Start-Sleep -Milliseconds 1000
+}
+
+function Start-UpdatedApp {
+  param([string]$TargetExe, [string]$TargetInstallDir)
+  if (-not (Test-Path $TargetExe)) {
+    Write-Log "Executable not found for relaunch: $TargetExe"
+    return
+  }
+  $normDir = $TargetInstallDir.TrimEnd('\')
+  $alreadyRunning = Get-Process -Name 'BVDKKH-Message' -ErrorAction SilentlyContinue | Where-Object {
+    $procPath = $null
+    try { $procPath = $_.Path } catch {}
+    $procPath -and $procPath.StartsWith($normDir, [System.StringComparison]::OrdinalIgnoreCase)
+  }
+  if ($alreadyRunning) {
+    Write-Log "Updated app is already running; skipping duplicate launch."
+    return
+  }
+  Write-Log "Relaunching $TargetExe --after-update"
+  Start-Process -FilePath $TargetExe -ArgumentList '--after-update' -WorkingDirectory $TargetInstallDir | Out-Null
+}
+''';
+
+  static String buildInnoUpdaterScript({
+    required int parentPid,
+    required String installerPath,
+    required String installDir,
+    required String executablePath,
+    String? logPath,
+    String? innoLogPath,
+    bool cleanupInstallerPath = false,
+  }) {
+    final resolvedLog =
+        logPath ?? p.join(Directory.systemTemp.path, 'bvdkkh_updater.log');
+    final resolvedInnoLog =
+        innoLogPath ??
+        p.join(Directory.systemTemp.path, 'bvdkkh_inno_setup.log');
+    return '''
+\$ErrorActionPreference = 'Stop'
+\$ParentPid = $parentPid
+\$InstallerPath = '${_psQuote(installerPath)}'
+\$InstallDir = '${_psQuote(installDir)}'
+\$ExePath = '${_psQuote(executablePath)}'
+\$LogPath = '${_psQuote(resolvedLog)}'
+\$InnoLogPath = '${_psQuote(resolvedInnoLog)}'
+\$CleanupInstaller = \$${cleanupInstallerPath ? 'true' : 'false'}
+
+${_psCommonHelpers()}
+
+try {
+  Write-Log "=== Inno Setup update started (parent PID \$ParentPid) ==="
+  Write-Log "Installer: \$InstallerPath"
+  Write-Log "InstallDir: \$InstallDir"
+
+  Stop-AppInstances -TargetPid \$ParentPid -TargetInstallDir \$InstallDir
+
+  \$isWritable = \$false
+  try {
+    \$probe = Join-Path \$InstallDir ('.bvdkkh_upd_probe_' + [System.Guid]::NewGuid().ToString('N'))
+    [System.IO.File]::WriteAllText(\$probe, 'ok')
+    Remove-Item -Path \$probe -Force -ErrorAction SilentlyContinue
+    \$isWritable = \$true
+  } catch {
+    \$isWritable = \$false
+  }
+
+  \$scopeArg = if (\$isWritable) { '/CURRENTUSER' } else { '/ALLUSERS' }
+  \$argsList = @(
+    '/SP-',
+    '/VERYSILENT',
+    '/SUPPRESSMSGBOXES',
+    '/NORESTART',
+    '/NOCANCEL',
+    '/CLOSEAPPLICATIONS',
+    '/FORCECLOSEAPPLICATIONS',
+    ('/DIR="' + \$InstallDir + '"'),
+    ('/LOG="' + \$InnoLogPath + '"'),
+    \$scopeArg
+  )
+  Write-Log "Running Inno Setup (writable=\$isWritable, scope=\$scopeArg)"
+  if (\$isWritable) {
+    \$proc = Start-Process -FilePath \$InstallerPath -ArgumentList \$argsList -Wait -PassThru
+  } else {
+    \$proc = Start-Process -FilePath \$InstallerPath -ArgumentList \$argsList -Verb RunAs -Wait -PassThru
+  }
+  Write-Log "Inno Setup exit code: \$(\$proc.ExitCode)"
+  Start-Sleep -Milliseconds 1200
+  Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
+} catch {
+  Write-Log "ERROR during Inno update: \$(\$_.Exception.Message)"
+  Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
+} finally {
+  if (\$CleanupInstaller -and (Test-Path \$InstallerPath)) {
+    Remove-Item -Path \$InstallerPath -Force -ErrorAction SilentlyContinue
+  }
+  Remove-Item -Path \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+}
+''';
+  }
+
   static String buildPortableUpdaterScript({
     required int parentPid,
     required String zipPath,
     required String installDir,
     required String executablePath,
+    String? logPath,
+    bool cleanupPackage = false,
   }) {
-    String psQuote(String s) => s.replaceAll("'", "''");
+    final resolvedLog =
+        logPath ?? p.join(Directory.systemTemp.path, 'bvdkkh_updater.log');
     return '''
 \$ErrorActionPreference = 'Stop'
 \$ParentPid = $parentPid
-\$ZipPath = '${psQuote(zipPath)}'
-\$InstallDir = '${psQuote(installDir)}'
-\$ExePath = '${psQuote(executablePath)}'
+\$ZipPath = '${_psQuote(zipPath)}'
+\$InstallDir = '${_psQuote(installDir)}'
+\$ExePath = '${_psQuote(executablePath)}'
+\$LogPath = '${_psQuote(resolvedLog)}'
+\$CleanupPackage = \$${cleanupPackage ? 'true' : 'false'}
 \$TempExtract = Join-Path ([System.IO.Path]::GetTempPath()) ('bvdkkh_update_' + [System.Guid]::NewGuid().ToString('N'))
 
+${_psCommonHelpers()}
+
 try {
-  for (\$i = 0; \$i -lt 60; \$i++) {
-    if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 500
-  }
+  Write-Log "=== Portable ZIP update started (parent PID \$ParentPid) ==="
+  Write-Log "ZipPath: \$ZipPath"
+  Write-Log "InstallDir: \$InstallDir"
+
+  Stop-AppInstances -TargetPid \$ParentPid -TargetInstallDir \$InstallDir
+
   if (Test-Path \$TempExtract) { Remove-Item -Recurse -Force \$TempExtract }
   Expand-Archive -Path \$ZipPath -DestinationPath \$TempExtract -Force
 
-  Get-ChildItem -Path \$TempExtract -Force | Where-Object { \$_.Name -ne 'app_data' } | ForEach-Object {
-    Copy-Item -Path \$_.FullName -Destination \$InstallDir -Recurse -Force
+  Write-Log "Copying files via robocopy (preserving app_data)"
+  & robocopy "\$TempExtract" "\$InstallDir" /E /XD app_data /R:15 /W:1 /NP | Out-Null
+  \$rc = \$LASTEXITCODE
+  Write-Log "robocopy exit code: \$rc"
+  if (\$rc -ge 8) {
+    throw "robocopy failed with exit code \$rc"
   }
 
-  Start-Process -FilePath \$ExePath
+  Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
+} catch {
+  Write-Log "ERROR during Portable ZIP update: \$(\$_.Exception.Message)"
+  Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
 } finally {
   if (Test-Path \$TempExtract) { Remove-Item -Recurse -Force \$TempExtract -ErrorAction SilentlyContinue }
+  if (\$CleanupPackage -and (Test-Path \$ZipPath)) {
+    Remove-Item -Path \$ZipPath -Force -ErrorAction SilentlyContinue
+  }
   Remove-Item -Path \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }
 ''';
@@ -419,27 +588,70 @@ try {
     required int parentPid,
     required String msiPath,
     required String executablePath,
+    String? installDir,
+    String? logPath,
+    String? msiLogPath,
+    bool cleanupPackage = false,
   }) {
-    String psQuote(String s) => s.replaceAll("'", "''");
+    final resolvedInstallDir = installDir ?? p.dirname(executablePath);
+    final resolvedLog =
+        logPath ?? p.join(Directory.systemTemp.path, 'bvdkkh_updater.log');
+    final resolvedMsiLog =
+        msiLogPath ??
+        p.join(Directory.systemTemp.path, 'bvdkkh_msi_setup.log');
     return '''
 \$ErrorActionPreference = 'Stop'
 \$ParentPid = $parentPid
-\$MsiPath = '${psQuote(msiPath)}'
-\$ExePath = '${psQuote(executablePath)}'
+\$MsiPath = '${_psQuote(msiPath)}'
+\$InstallDir = '${_psQuote(resolvedInstallDir)}'
+\$ExePath = '${_psQuote(executablePath)}'
+\$LogPath = '${_psQuote(resolvedLog)}'
+\$MsiLogPath = '${_psQuote(resolvedMsiLog)}'
+\$CleanupPackage = \$${cleanupPackage ? 'true' : 'false'}
+
+${_psCommonHelpers()}
 
 try {
-  for (\$i = 0; \$i -lt 60; \$i++) {
-    if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 500
+  Write-Log "=== MSI update started (parent PID \$ParentPid) ==="
+  Write-Log "MsiPath: \$MsiPath"
+  Write-Log "InstallDir: \$InstallDir"
+
+  Stop-AppInstances -TargetPid \$ParentPid -TargetInstallDir \$InstallDir
+
+  \$msiArgs = @(
+    '/i',
+    ('"' + \$MsiPath + '"'),
+    '/passive',
+    '/norestart',
+    '/L*v',
+    ('"' + \$MsiLogPath + '"')
+  )
+  \$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList \$msiArgs -Verb RunAs -Wait -PassThru
+  Write-Log "msiexec exit code: \$(\$proc.ExitCode)"
+  if (\$proc.ExitCode -eq 0 -or \$proc.ExitCode -eq 3010) {
+    Start-Sleep -Milliseconds 1000
+    Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
+  } else {
+    Write-Log "MSI install returned non-success code \$(\$proc.ExitCode); relaunching existing app."
+    Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
   }
-  \$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + \$MsiPath + '"'), '/passive', '/norestart') -Wait -PassThru
-  if (\$proc.ExitCode -eq 0 -and (Test-Path \$ExePath)) {
-    Start-Process -FilePath \$ExePath
-  }
+} catch {
+  Write-Log "ERROR during MSI update: \$(\$_.Exception.Message)"
+  Start-UpdatedApp -TargetExe \$ExePath -TargetInstallDir \$InstallDir
 } finally {
+  if (\$CleanupPackage -and (Test-Path \$MsiPath)) {
+    Remove-Item -Path \$MsiPath -Force -ErrorAction SilentlyContinue
+  }
   Remove-Item -Path \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
 }
 ''';
+  }
+
+  static bool _isPathInside(String candidatePath, String dirPath) {
+    final normCandidate = p.normalize(p.absolute(candidatePath)).toLowerCase();
+    final normDir = p.normalize(p.absolute(dirPath)).toLowerCase();
+    return normCandidate == normDir ||
+        normCandidate.startsWith('$normDir${Platform.pathSeparator}');
   }
 
   Future<void> applyUpdateAndRestart({
@@ -457,54 +669,74 @@ try {
     final exePath = executablePath ?? Platform.resolvedExecutable;
     final installDir = p.dirname(exePath);
     final ext = p.extension(downloadedFile.path).toLowerCase();
+    final stamp = DateTime.now().millisecondsSinceEpoch;
 
-    if (ext == '.exe' || installMode == WindowsInstallMode.innoSetup && ext == '.exe') {
-      await _launchDetached(
-        downloadedFile.path,
-        const [
-          '/VERYSILENT',
-          '/SUPPRESSMSGBOXES',
-          '/NORESTART',
-          '/CLOSEAPPLICATIONS',
-          '/RESTARTAPPLICATIONS',
-        ],
-      );
-    } else if (ext == '.msi') {
-      final script = buildMsiUpdaterScript(
+    var stagedPackagePath = downloadedFile.path;
+    var cleanupPackage = false;
+    if (_isPathInside(downloadedFile.path, installDir)) {
+      try {
+        final stagedFile = File(
+          p.join(Directory.systemTemp.path, 'bvdkkh_pkg_$stamp$ext'),
+        );
+        await downloadedFile.copy(stagedFile.path);
+        stagedPackagePath = stagedFile.path;
+        cleanupPackage = true;
+      } catch (_) {
+        // Fallback to original path if temp copy fails.
+        stagedPackagePath = downloadedFile.path;
+        cleanupPackage = false;
+      }
+    }
+
+    final String script;
+    final String scriptName;
+    if (ext == '.exe' ||
+        (installMode == WindowsInstallMode.innoSetup && ext == '.exe')) {
+      script = buildInnoUpdaterScript(
         parentPid: pid,
-        msiPath: downloadedFile.path,
-        executablePath: exePath,
-      );
-      final scriptFile = File(
-        p.join(
-          Directory.systemTemp.path,
-          'bvdkkh_apply_msi_${DateTime.now().millisecondsSinceEpoch}.ps1',
-        ),
-      );
-      await scriptFile.writeAsBytes(<int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)], flush: true);
-      await _launchDetached(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
-      );
-    } else {
-      final script = buildPortableUpdaterScript(
-        parentPid: pid,
-        zipPath: downloadedFile.path,
+        installerPath: stagedPackagePath,
         installDir: installDir,
         executablePath: exePath,
+        cleanupInstallerPath: cleanupPackage,
       );
-      final scriptFile = File(
-        p.join(
-          Directory.systemTemp.path,
-          'bvdkkh_apply_zip_${DateTime.now().millisecondsSinceEpoch}.ps1',
-        ),
+      scriptName = 'bvdkkh_apply_inno_$stamp.ps1';
+    } else if (ext == '.msi') {
+      script = buildMsiUpdaterScript(
+        parentPid: pid,
+        msiPath: stagedPackagePath,
+        executablePath: exePath,
+        installDir: installDir,
+        cleanupPackage: cleanupPackage,
       );
-      await scriptFile.writeAsBytes(<int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)], flush: true);
-      await _launchDetached(
-        'powershell.exe',
-        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
+      scriptName = 'bvdkkh_apply_msi_$stamp.ps1';
+    } else {
+      script = buildPortableUpdaterScript(
+        parentPid: pid,
+        zipPath: stagedPackagePath,
+        installDir: installDir,
+        executablePath: exePath,
+        cleanupPackage: cleanupPackage,
       );
+      scriptName = 'bvdkkh_apply_zip_$stamp.ps1';
     }
+
+    final scriptFile = File(p.join(Directory.systemTemp.path, scriptName));
+    await scriptFile.writeAsBytes(
+      <int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)],
+      flush: true,
+    );
+    await _launchDetached(
+      _resolvePowerShellExecutable(),
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        scriptFile.path,
+      ],
+    );
 
     await requestAppQuit();
   }

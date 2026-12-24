@@ -23,25 +23,38 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       GetCommandLineArguments();
 
   bool start_minimized = false;
+  bool after_update = false;
   for (const auto& arg : command_line_arguments) {
     if (arg == "--minimized") {
       start_minimized = true;
-      break;
+    } else if (arg == "--after-update") {
+      after_update = true;
     }
   }
 
-  HANDLE single_instance_mutex =
-      ::CreateMutexW(nullptr, TRUE, L"Local\\BVDKKH_Message_SingleInstance_Mutex");
-  if (single_instance_mutex != nullptr &&
-      ::GetLastError() == ERROR_ALREADY_EXISTS) {
-    HWND existing = ::FindWindowW(L"BVDKKH_MESSAGE_WIN32_WINDOW", nullptr);
-    if (existing != nullptr) {
-      UINT wm_show = ::RegisterWindowMessageW(L"BVDKKH_MESSAGE_SHOW_EXISTING");
-      ::PostMessageW(existing, wm_show, 0, 0);
+  HANDLE single_instance_mutex = nullptr;
+  const int max_attempts = after_update ? 20 : 1;
+  for (int attempt = 0; attempt < max_attempts; ++attempt) {
+    single_instance_mutex =
+        ::CreateMutexW(nullptr, TRUE, L"Local\\BVDKKH_Message_SingleInstance_Mutex");
+    if (single_instance_mutex != nullptr &&
+        ::GetLastError() == ERROR_ALREADY_EXISTS) {
+      if (after_update && attempt + 1 < max_attempts) {
+        ::CloseHandle(single_instance_mutex);
+        single_instance_mutex = nullptr;
+        ::Sleep(250);
+        continue;
+      }
+      HWND existing = ::FindWindowW(L"BVDKKH_MESSAGE_WIN32_WINDOW", nullptr);
+      if (existing != nullptr) {
+        UINT wm_show = ::RegisterWindowMessageW(L"BVDKKH_MESSAGE_SHOW_EXISTING");
+        ::PostMessageW(existing, wm_show, 0, 0);
+      }
+      ::CloseHandle(single_instance_mutex);
+      ::CoUninitialize();
+      return EXIT_SUCCESS;
     }
-    ::CloseHandle(single_instance_mutex);
-    ::CoUninitialize();
-    return EXIT_SUCCESS;
+    break;
   }
 
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));

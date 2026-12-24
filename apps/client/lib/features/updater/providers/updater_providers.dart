@@ -5,6 +5,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/config/app_build_info.dart';
 import '../../../core/services/app_storage_paths.dart';
+import '../../../core/services/client_log_service.dart';
 import '../../../core/services/desktop_notification_service.dart';
 import '../../../core/services/desktop_system_service.dart';
 import '../../settings/providers/settings_providers.dart';
@@ -162,6 +163,10 @@ class UpdaterController extends Notifier<UpdateState> {
 
       final mode = service.detectInstallMode();
       final artifact = service.selectArtifact(release, mode);
+      ClientLogService.instance.info(
+        'updater',
+        'Found release v${release.version} (mode=${mode.name}, artifact=${artifact?.filename ?? 'none'})',
+      );
       if (artifact == null) {
         state = state.copyWith(
           stage: manual ? UpdateStage.error : UpdateStage.idle,
@@ -205,6 +210,10 @@ class UpdaterController extends Notifier<UpdateState> {
       );
       if (!ref.mounted) return;
 
+      ClientLogService.instance.info(
+        'updater',
+        'Downloaded and verified ${downloaded.file.path} (sha256=${downloaded.sha256.substring(0, 12)})',
+      );
       state = state.copyWith(
         stage: UpdateStage.readyToInstall,
         downloadedFilePath: downloaded.file.path,
@@ -224,6 +233,11 @@ class UpdaterController extends Notifier<UpdateState> {
           .read(desktopSystemServiceProvider)
           .setTrayTooltip('BVDKKH-Message — Có bản cập nhật v${release.version}');
     } catch (err) {
+      ClientLogService.instance.warn(
+        'updater',
+        'Update check/download failed (manual=$manual)',
+        error: err,
+      );
       if (!ref.mounted) return;
       final now = DateTime.now();
       if (manual) {
@@ -260,14 +274,32 @@ class UpdaterController extends Notifier<UpdateState> {
     try {
       final service = ref.read(appUpdaterServiceProvider);
       final mode = service.detectInstallMode();
+      ClientLogService.instance.info(
+        'updater',
+        'Launching updater for ${file.path} (mode=${mode.name}, pid=$pid)',
+      );
+      await ClientLogService.instance.flush();
       await service.applyUpdateAndRestart(
         downloadedFile: file,
         installMode: mode,
-        requestAppQuit: () =>
-            ref.read(desktopSystemServiceProvider).quitApplication(),
+        requestAppQuit: () async {
+          await ref.read(desktopSystemServiceProvider).quitApplication();
+          if (Platform.isWindows &&
+              !Platform.environment.containsKey('FLUTTER_TEST')) {
+            Future<void>.delayed(
+              const Duration(milliseconds: 600),
+              () => exit(0),
+            );
+          }
+        },
       );
       return null;
     } catch (err) {
+      ClientLogService.instance.error(
+        'updater',
+        'Failed to launch updater',
+        error: err,
+      );
       if (!ref.mounted) return null;
       final msg = 'Không thể khởi chạy trình cập nhật: $err';
       state = state.copyWith(stage: UpdateStage.error, errorMessage: msg);

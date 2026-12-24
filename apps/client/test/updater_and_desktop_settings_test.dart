@@ -259,6 +259,21 @@ void main() {
     await File(p.join(dir.path, 'unins000.exe')).writeAsString('unins');
     expect(service.detectInstallMode(executablePath: fakeExe), WindowsInstallMode.innoSetup);
 
+    final innoScript = AppUpdaterService.buildInnoUpdaterScript(
+      parentPid: 9999,
+      installerPath: r'C:\temp\setup.exe',
+      installDir: r'C:\apps\BVDKKH-Message',
+      executablePath: r'C:\apps\BVDKKH-Message\BVDKKH-Message.exe',
+    );
+    expect(innoScript, contains('9999'));
+    expect(innoScript, contains('Stop-Process'));
+    expect(innoScript, contains('/VERYSILENT'));
+    expect(innoScript, contains('/DIR='));
+    expect(innoScript, contains('/CURRENTUSER'));
+    expect(innoScript, contains('/ALLUSERS'));
+    expect(innoScript, contains('--after-update'));
+    expect(innoScript, contains(r'$LogPath'));
+
     final portableScript = AppUpdaterService.buildPortableUpdaterScript(
       parentPid: 1234,
       zipPath: r'C:\temp\update.zip',
@@ -266,8 +281,11 @@ void main() {
       executablePath: r'C:\apps\BVDKKH-Message\BVDKKH-Message.exe',
     );
     expect(portableScript, contains('1234'));
-    expect(portableScript, contains("ne 'app_data'"));
+    expect(portableScript, contains('Stop-Process'));
+    expect(portableScript, contains('app_data'));
+    expect(portableScript, contains('robocopy'));
     expect(portableScript, contains('Expand-Archive'));
+    expect(portableScript, contains('--after-update'));
 
     final msiScript = AppUpdaterService.buildMsiUpdaterScript(
       parentPid: 5678,
@@ -275,8 +293,65 @@ void main() {
       executablePath: r'C:\Program Files\BVDKKH-Message\BVDKKH-Message.exe',
     );
     expect(msiScript, contains('5678'));
+    expect(msiScript, contains('Stop-Process'));
     expect(msiScript, contains('msiexec.exe'));
     expect(msiScript, contains('/passive'));
+    expect(msiScript, contains('-Verb RunAs'));
+    expect(msiScript, contains('3010'));
+    expect(msiScript, contains('--after-update'));
+
+    // Verify applyUpdateAndRestart routes .exe through PowerShell .ps1 and stages out of installDir
+    String? launchedExe;
+    List<String>? launchedArgs;
+    var quitCalled = false;
+    final launchedService = AppUpdaterService(
+      launchDetached: (exe, args) async {
+        launchedExe = exe;
+        launchedArgs = args;
+      },
+    );
+
+    final updatesDir = Directory(p.join(dir.path, 'app_data', 'updates'));
+    await updatesDir.create(recursive: true);
+    final fakeSetup = File(p.join(updatesDir.path, 'BVDKKH-Message-Setup-v0.2.0.exe'));
+    await fakeSetup.writeAsString('setup');
+    await launchedService.applyUpdateAndRestart(
+      downloadedFile: fakeSetup,
+      installMode: WindowsInstallMode.innoSetup,
+      executablePath: fakeExe,
+      requestAppQuit: () async {
+        quitCalled = true;
+      },
+    );
+    expect(quitCalled, isTrue);
+    expect(launchedExe?.toLowerCase(), contains('powershell'));
+    final innoPs1Idx = launchedArgs!.indexOf('-File') + 1;
+    final innoPs1Path = launchedArgs![innoPs1Idx];
+    final innoPs1Content = await File(innoPs1Path).readAsString();
+    expect(innoPs1Content, contains('bvdkkh_pkg_'));
+    expect(innoPs1Content, contains('/VERYSILENT'));
+    await File(innoPs1Path).delete();
+
+    // Verify applyUpdateAndRestart stages .zip out of installDir
+    quitCalled = false;
+    final fakeZip = File(p.join(updatesDir.path, 'BVDKKH-Message-v0.2.0.zip'));
+    await fakeZip.writeAsString('zip');
+    await launchedService.applyUpdateAndRestart(
+      downloadedFile: fakeZip,
+      installMode: WindowsInstallMode.portableZip,
+      executablePath: fakeExe,
+      requestAppQuit: () async {
+        quitCalled = true;
+      },
+    );
+    expect(quitCalled, isTrue);
+    expect(launchedExe?.toLowerCase(), contains('powershell'));
+    final zipPs1Idx = launchedArgs!.indexOf('-File') + 1;
+    final zipPs1Path = launchedArgs![zipPs1Idx];
+    final zipPs1Content = await File(zipPs1Path).readAsString();
+    expect(zipPs1Content, contains('bvdkkh_pkg_'));
+    expect(zipPs1Content, contains('robocopy'));
+    await File(zipPs1Path).delete();
   });
 
   test('default background/startup preferences are ON and invoke desktop adapter', () async {
