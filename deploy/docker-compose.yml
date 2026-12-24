@@ -1,6 +1,13 @@
 # BVDKKH Hospital Internal Messaging & Calling — Air-Gapped Linux Docker Stack
 # All secrets must be supplied via deploy/.env (copy from deploy/.env.example).
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+    compress: "true"
+
 networks:
   hospital_internal:
     driver: bridge
@@ -11,6 +18,8 @@ volumes:
   minio_data:
   caddy_data:
   caddy_config:
+  caddy_logs:
+  server_logs:
   clamav_db:
 
 services:
@@ -18,6 +27,7 @@ services:
     image: caddy:2-alpine
     container_name: bvdkkh-caddy
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "443:443"
     volumes:
@@ -25,6 +35,7 @@ services:
       - ./certs:/etc/caddy/certs:ro
       - caddy_data:/data
       - caddy_config:/config
+      - caddy_logs:/var/log/caddy
     environment:
       HOSPITAL_DOMAIN: ${HOSPITAL_DOMAIN:-chat.bvdkkh.local}
     depends_on:
@@ -42,10 +53,15 @@ services:
     image: bvdkkh/hospital-chat-server:0.1.0
     container_name: bvdkkh-server
     restart: unless-stopped
+    logging: *default-logging
     environment:
       APP_ENV: production
       BIND_ADDR: 0.0.0.0:8080
-      RUST_LOG: info,tower_http=info
+      RUST_LOG: info,tower_http=warn,sqlx=warn
+      LOG_DIR: /var/log/bvdkkh
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
+      LOG_MAX_FILE_MB: ${LOG_MAX_FILE_MB:-50}
       DATABASE_URL: postgres://${POSTGRES_USER:-bvdkkh}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-bvdkkh_chat}
       VALKEY_URL: redis://:${VALKEY_PASSWORD:?VALKEY_PASSWORD is required}@valkey:6379/0
       ENVELOPE_MASTER_KEY_HEX: ${ENVELOPE_MASTER_KEY_HEX:?ENVELOPE_MASTER_KEY_HEX is required}
@@ -67,6 +83,7 @@ services:
       RELEASES_DIR: /app/releases
     volumes:
       - ./releases:/app/releases:ro
+      - server_logs:/var/log/bvdkkh
     depends_on:
       postgres:
         condition: service_healthy
@@ -86,6 +103,7 @@ services:
     image: postgres:17-alpine
     container_name: bvdkkh-postgres
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-bvdkkh}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -104,6 +122,7 @@ services:
     image: valkey/valkey:8-alpine
     container_name: bvdkkh-valkey
     restart: unless-stopped
+    logging: *default-logging
     command: ["valkey-server", "--appendonly", "yes", "--requirepass", "${VALKEY_PASSWORD:?VALKEY_PASSWORD is required}"]
     volumes:
       - valkey_data:/data
@@ -119,6 +138,7 @@ services:
     image: pgsty/minio:latest
     container_name: bvdkkh-minio
     restart: unless-stopped
+    logging: *default-logging
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-bvdkkh-minio}
@@ -137,6 +157,7 @@ services:
     image: livekit/livekit-server:latest
     container_name: bvdkkh-livekit
     restart: unless-stopped
+    logging: *default-logging
     command: ["--config", "/etc/livekit.yaml"]
     volumes:
       - ./livekit/livekit.yaml:/etc/livekit.yaml:ro
@@ -152,6 +173,7 @@ services:
     image: coturn/coturn:latest
     container_name: bvdkkh-coturn
     restart: unless-stopped
+    logging: *default-logging
     network_mode: host
     volumes:
       - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
@@ -162,6 +184,7 @@ services:
     image: clamav/clamav:latest
     container_name: bvdkkh-clamav
     restart: unless-stopped
+    logging: *default-logging
     environment:
       # Air-gapped: update .cvd signature files offline via IT scripts instead of freshclam internet pulls
       CLAMAV_NO_FRESHCLAMD: "true"

@@ -5,7 +5,8 @@ use crate::modules::access::{
     notify_users_about_avatar, notify_visible_users_about_presence, require_permission,
     resolve_user_access, shares_conversation,
 };
-use crate::modules::audit::record_audit_event;
+use crate::modules::audit::{record_audit_event, record_audit_event_ex, record_security_event};
+use shared_protocol::auth::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::security::{RequireAuth, hash_password, sha256_hex, validate_uploaded_file, verify_password};
 use crate::state::AppState;
 use crate::store::DataStore;
@@ -167,8 +168,24 @@ pub async fn change_my_password(
 
     match &state.store {
         DataStore::Memory(mem) => {
-            mem.change_my_password(claims.sub, &req.current_password, new_hash)
-                .await?;
+            if let Err(err) = mem
+                .change_my_password(claims.sub, &req.current_password, new_hash)
+                .await
+            {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(claims.sub),
+                    Some(claims.dev),
+                    "user.change_password_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    Some(claims.sub),
+                    serde_json::json!({ "reason": err.to_string() }),
+                )
+                .await;
+                return Err(err);
+            }
         }
         DataStore::Postgres(pool) => {
             let stored_hash: Option<String> =
@@ -184,6 +201,18 @@ pub async fn change_my_password(
                 ));
             };
             if !verify_password(&req.current_password, &stored_hash)? {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(claims.sub),
+                    Some(claims.dev),
+                    "user.change_password_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    Some(claims.sub),
+                    serde_json::json!({ "reason": "wrong_current_password" }),
+                )
+                .await;
                 return Err(AppError::Unauthorized(
                     "Current password is incorrect".to_string(),
                 ));
@@ -237,11 +266,14 @@ async fn save_avatar_inner(
     }
 
     if let ClamScanOutcome::Infected(sig) = state.infra.scan_upload(&bytes).await? {
-        let _ = record_audit_event(
+        let _ = record_audit_event_ex(
             &state.store,
             Some(actor_user_id),
             None,
             "media.malware_blocked",
+            AuditCategory::Security,
+            AuditSeverity::Critical,
+            AuditOutcome::Denied,
             "user_avatar",
             Some(target_user_id),
             serde_json::json!({ "signature": sig, "filename": req.filename }),

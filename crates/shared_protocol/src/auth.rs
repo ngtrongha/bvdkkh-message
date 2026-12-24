@@ -363,16 +363,177 @@ pub struct UpdateUserStatusRequest {
     pub status: AccountStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditSeverity {
+    #[default]
+    Info,
+    Warning,
+    Critical,
+}
+
+impl AuditSeverity {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warning => "warning",
+            Self::Critical => "critical",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "warning" => Self::Warning,
+            "critical" => Self::Critical,
+            _ => Self::Info,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditOutcome {
+    #[default]
+    Success,
+    Failure,
+    Denied,
+}
+
+impl AuditOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+            Self::Denied => "denied",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "failure" => Self::Failure,
+            "denied" => Self::Denied,
+            _ => Self::Success,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditCategory {
+    Auth,
+    Admin,
+    User,
+    Chat,
+    Media,
+    Call,
+    Security,
+    #[default]
+    System,
+}
+
+impl AuditCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Admin => "admin",
+            Self::User => "user",
+            Self::Chat => "chat",
+            Self::Media => "media",
+            Self::Call => "call",
+            Self::Security => "security",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auth" => Self::Auth,
+            "admin" => Self::Admin,
+            "user" => Self::User,
+            "chat" => Self::Chat,
+            "media" => Self::Media,
+            "call" => Self::Call,
+            "security" => Self::Security,
+            _ => Self::System,
+        }
+    }
+
+    pub fn infer_from_action(action: &str) -> Self {
+        match action.split('.').next().unwrap_or_default() {
+            "auth" => Self::Auth,
+            "admin" => Self::Admin,
+            "user" => Self::User,
+            "chat" => Self::Chat,
+            "media" => Self::Media,
+            "call" => Self::Call,
+            "security" => Self::Security,
+            _ => Self::System,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditLogDto {
     pub id: Uuid,
+    #[serde(default)]
+    pub seq_no: i64,
     pub actor_user_id: Option<Uuid>,
+    #[serde(default)]
+    pub actor_employee_code: Option<String>,
+    #[serde(default)]
+    pub actor_full_name: Option<String>,
     pub actor_device_id: Option<Uuid>,
+    #[serde(default)]
+    pub actor_ip: Option<String>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub category: AuditCategory,
+    #[serde(default)]
+    pub severity: AuditSeverity,
+    #[serde(default)]
+    pub outcome: AuditOutcome,
     pub action: String,
     pub target_type: String,
     pub target_id: Option<Uuid>,
     pub metadata_json: String,
+    #[serde(default)]
+    pub prev_hash: String,
+    #[serde(default)]
+    pub entry_hash: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditLogSummaryDto {
+    pub total_24h: i64,
+    pub critical_24h: i64,
+    pub warning_24h: i64,
+    pub failure_24h: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogPageResponse {
+    pub items: Vec<AuditLogDto>,
+    pub total: i64,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    pub summary: AuditLogSummaryDto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditChainVerifyResponse {
+    pub valid: bool,
+    pub checked_count: i64,
+    pub legacy_count: i64,
+    pub first_broken_seq: Option<i64>,
+    pub first_broken_id: Option<Uuid>,
+    pub latest_seq: i64,
+    pub latest_hash: Option<String>,
+    pub message: String,
 }
 
 impl AccountStatus {
@@ -421,5 +582,51 @@ mod tests {
             VisibilityScope::SelectedDepartments
         );
         assert_eq!(UserRole::Doctor.default_position_id(), POS_DOCTOR);
+    }
+
+    #[test]
+    fn audit_enums_round_trip_and_infer_category() {
+        for sev in [
+            AuditSeverity::Info,
+            AuditSeverity::Warning,
+            AuditSeverity::Critical,
+        ] {
+            assert_eq!(AuditSeverity::from_db_str(sev.as_str()), sev);
+        }
+        for out in [
+            AuditOutcome::Success,
+            AuditOutcome::Failure,
+            AuditOutcome::Denied,
+        ] {
+            assert_eq!(AuditOutcome::from_db_str(out.as_str()), out);
+        }
+        for cat in [
+            AuditCategory::Auth,
+            AuditCategory::Admin,
+            AuditCategory::User,
+            AuditCategory::Chat,
+            AuditCategory::Media,
+            AuditCategory::Call,
+            AuditCategory::Security,
+            AuditCategory::System,
+        ] {
+            assert_eq!(AuditCategory::from_db_str(cat.as_str()), cat);
+        }
+        assert_eq!(
+            AuditCategory::infer_from_action("auth.login_failed"),
+            AuditCategory::Auth
+        );
+        assert_eq!(
+            AuditCategory::infer_from_action("media.malware_blocked"),
+            AuditCategory::Media
+        );
+        assert_eq!(
+            AuditCategory::infer_from_action("security.permission_denied"),
+            AuditCategory::Security
+        );
+        assert_eq!(
+            AuditCategory::infer_from_action("unknown_action"),
+            AuditCategory::System
+        );
     }
 }

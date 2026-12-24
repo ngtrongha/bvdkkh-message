@@ -235,6 +235,24 @@ pub async fn request_call_token(
         }
     };
 
+    let _ = crate::modules::audit::record_audit_event_ex(
+        &state.store,
+        Some(claims.sub),
+        Some(claims.dev),
+        "call.token_issued",
+        shared_protocol::auth::AuditCategory::Call,
+        shared_protocol::auth::AuditSeverity::Info,
+        shared_protocol::auth::AuditOutcome::Success,
+        "call_session",
+        Some(call_id),
+        serde_json::json!({
+            "conversation_id": req.conversation_id,
+            "media_type": req.media_type,
+            "room_name": room_name,
+        }),
+    )
+    .await;
+
     Ok(Json(CallTokenResponse {
         call_id,
         livekit_url,
@@ -365,6 +383,21 @@ pub async fn livekit_webhook(
                 }
                 _ => {}
             },
+        }
+        if event == "room_finished" {
+            let _ = crate::modules::audit::record_audit_event_ex(
+                &state.store,
+                None,
+                None,
+                "call.room_finished",
+                shared_protocol::auth::AuditCategory::Call,
+                shared_protocol::auth::AuditSeverity::Info,
+                shared_protocol::auth::AuditOutcome::Success,
+                "call_session",
+                None,
+                serde_json::json!({ "room_name": room }),
+            )
+            .await;
         }
     }
 

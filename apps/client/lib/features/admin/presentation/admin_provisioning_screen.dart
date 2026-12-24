@@ -14,6 +14,7 @@ import '../../auth/providers/auth_providers.dart';
 import '../../chat/providers/chat_providers.dart';
 import '../../profile/providers/avatar_providers.dart';
 import '../providers/admin_providers.dart';
+import 'audit_log_tab.dart';
 import 'department_editor_dialog.dart';
 
 class _AdminDeptNode {
@@ -108,7 +109,6 @@ class AdminProvisioningScreen extends HookConsumerWidget {
     final users = ref.watch(adminUsersProvider);
     final departments = ref.watch(adminDepartmentsProvider);
     final positions = ref.watch(adminPositionsProvider);
-    final auditLogs = ref.watch(auditLogsProvider);
     final deptUnitFilter = useState<DepartmentUnitType?>(null);
 
     final p = context.palette;
@@ -1274,64 +1274,7 @@ class AdminProvisioningScreen extends HookConsumerWidget {
       );
     }
 
-    Widget buildAuditTab() {
-      return ListView.separated(
-        padding: const EdgeInsets.all(24),
-        itemCount: auditLogs.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 8),
-        itemBuilder: (_, index) {
-          final log = auditLogs[index];
-          return Card(
-            elevation: 0,
-            margin: EdgeInsets.zero,
-            color: p.surface,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-              side: BorderSide(color: p.border),
-            ),
-            child: ListTile(
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 16,
-                vertical: 8,
-              ),
-              leading: Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: p.primarySoft,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Icon(
-                  Icons.history_outlined,
-                  size: 18,
-                  color: p.primary,
-                ),
-              ),
-              title: Text(
-                log.action,
-                style: TextStyle(
-                  fontWeight: FontWeight.w600,
-                  fontSize: 13,
-                  color: p.inkPrimary,
-                ),
-              ),
-              subtitle: Padding(
-                padding: const EdgeInsets.only(top: 4),
-                child: Text(
-                  '${log.targetType} • ${log.metadataJson}',
-                  style: AppTheme.tabular(
-                    TextStyle(
-                      fontSize: 12,
-                      color: p.inkSecondary,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
-      );
-    }
+    Widget buildAuditTab() => AuditLogTab(onNotify: notify);
 
     return ColoredBox(
       color: p.canvas,

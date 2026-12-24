@@ -433,6 +433,18 @@ pub async fn require_permission(
 ) -> Result<EffectiveUserAccess, AppError> {
     let access = resolve_user_access(state, user_id).await?;
     if !access.has_permission(perm) {
+        let _ = crate::modules::audit::record_security_event(
+            &state.store,
+            Some(user_id),
+            None,
+            "security.permission_denied",
+            shared_protocol::auth::AuditSeverity::Warning,
+            shared_protocol::auth::AuditOutcome::Denied,
+            "permission",
+            None,
+            serde_json::json!({ "required": perm.as_str() }),
+        )
+        .await;
         return Err(AppError::Forbidden(format!(
             "Missing required permission: {}",
             perm.as_str()
@@ -448,6 +460,19 @@ pub async fn require_any_permission(
 ) -> Result<EffectiveUserAccess, AppError> {
     let access = resolve_user_access(state, user_id).await?;
     if !perms.iter().any(|p| access.has_permission(*p)) {
+        let required: Vec<&str> = perms.iter().map(|p| p.as_str()).collect();
+        let _ = crate::modules::audit::record_security_event(
+            &state.store,
+            Some(user_id),
+            None,
+            "security.permission_denied",
+            shared_protocol::auth::AuditSeverity::Warning,
+            shared_protocol::auth::AuditOutcome::Denied,
+            "permission",
+            None,
+            serde_json::json!({ "required_any": required }),
+        )
+        .await;
         return Err(AppError::Forbidden(
             "Insufficient permissions for this action".to_string(),
         ));

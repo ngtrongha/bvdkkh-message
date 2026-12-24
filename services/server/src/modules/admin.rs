@@ -4,7 +4,10 @@ use crate::modules::access::{
     permissions_to_json, require_any_permission, require_permission, uuid_list_to_json,
     would_create_department_cycle,
 };
-use crate::modules::audit::record_audit_event;
+use crate::modules::audit::{
+    AuditQueryFilter, query_audit_logs, record_audit_event, record_audit_event_ex,
+    render_audit_logs_csv, verify_audit_chain,
+};
 use crate::security::{RequireAuth, sha256_hex};
 use crate::state::AppState;
 use crate::store::DataStore;
@@ -466,6 +469,27 @@ pub async fn bulk_provision_users(
         }
     }
 
+    let _ = record_audit_event_ex(
+        &state.store,
+        Some(claims.sub),
+        Some(claims.dev),
+        "admin.bulk_provision_users",
+        shared_protocol::auth::AuditCategory::Admin,
+        if errors.is_empty() {
+            shared_protocol::auth::AuditSeverity::Info
+        } else {
+            shared_protocol::auth::AuditSeverity::Warning
+        },
+        shared_protocol::auth::AuditOutcome::Success,
+        "user",
+        None,
+        serde_json::json!({
+            "provisioned_count": provisioned.len(),
+            "error_count": errors.len(),
+        }),
+    )
+    .await;
+
     Ok(Json(BulkProvisionResponse {
         provisioned,
         errors,
@@ -600,11 +624,22 @@ pub async fn update_user_status(
             .await;
     }
 
-    let _ = record_audit_event(
+    let status_severity = if matches!(
+        req.status,
+        AccountStatus::Suspended | AccountStatus::Deactivated
+    ) {
+        shared_protocol::auth::AuditSeverity::Warning
+    } else {
+        shared_protocol::auth::AuditSeverity::Info
+    };
+    let _ = record_audit_event_ex(
         &state.store,
         Some(claims.sub),
-        None,
+        Some(claims.dev),
         "admin.update_user_status",
+        shared_protocol::auth::AuditCategory::Admin,
+        status_severity,
+        shared_protocol::auth::AuditOutcome::Success,
         "user",
         Some(user_id),
         serde_json::json!({ "status": req.status.as_str() }),
@@ -1280,9 +1315,61 @@ pub async fn delete_position(
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct AuditQuery {
     pub limit: Option<usize>,
+    pub offset: Option<usize>,
+    pub q: Option<String>,
+    pub action: Option<String>,
+    pub category: Option<String>,
+    pub severity: Option<String>,
+    pub outcome: Option<String>,
+    pub actor_user_id: Option<Uuid>,
+    pub target_type: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub format: Option<String>,
+}
+
+impl AuditQuery {
+    fn to_filter(&self, default_limit: usize, max_limit: usize) -> AuditQueryFilter {
+        let parse_dt = |raw: Option<&str>| -> Option<chrono::DateTime<chrono::Utc>> {
+            raw.and_then(|s| chrono::DateTime::parse_from_rfc3339(s.trim()).ok())
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+        };
+        let category = self
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(shared_protocol::auth::AuditCategory::from_db_str);
+        let severity = self
+            .severity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(shared_protocol::auth::AuditSeverity::from_db_str);
+        let outcome = self
+            .outcome
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(shared_protocol::auth::AuditOutcome::from_db_str);
+
+        AuditQueryFilter {
+            q: self.q.clone(),
+            action: self.action.clone(),
+            category,
+            severity,
+            outcome,
+            actor_user_id: self.actor_user_id,
+            target_type: self.target_type.clone(),
+            from: parse_dt(self.from.as_deref()),
+            to: parse_dt(self.to.as_deref()),
+            limit: self.limit.unwrap_or(default_limit).clamp(1, max_limit),
+            offset: self.offset.unwrap_or(0),
+        }
+    }
 }
 
 pub async fn list_audit_logs(
@@ -1292,38 +1379,136 @@ pub async fn list_audit_logs(
 ) -> Result<Json<Vec<AuditLogDto>>, AppError> {
     require_permission(&state, claims.sub, Permission::ViewAuditLogs).await?;
 
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    match &state.store {
-        DataStore::Memory(mem) => Ok(Json(mem.list_audit_logs(limit).await)),
-        DataStore::Postgres(pool) => {
-            let rows = sqlx::query(
-                r#"
-                SELECT id, actor_user_id, actor_device_id, action, target_type, target_id,
-                       metadata::text AS metadata_json, created_at
-                FROM audit_logs
-                ORDER BY created_at DESC
-                LIMIT $1
-                "#,
-            )
-            .bind(limit as i64)
-            .fetch_all(pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("list audit logs failed: {e}")))?;
+    let filter = query.to_filter(100, 500);
+    let page = query_audit_logs(&state.store, &filter).await?;
+    Ok(Json(page.items))
+}
 
-            let logs = rows
-                .into_iter()
-                .map(|r| AuditLogDto {
-                    id: r.get("id"),
-                    actor_user_id: r.get("actor_user_id"),
-                    actor_device_id: r.get("actor_device_id"),
-                    action: r.get("action"),
-                    target_type: r.get("target_type"),
-                    target_id: r.get("target_id"),
-                    metadata_json: r.get("metadata_json"),
-                    created_at: r.get("created_at"),
-                })
-                .collect();
-            Ok(Json(logs))
-        }
+pub async fn search_audit_logs(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<shared_protocol::auth::AuditLogPageResponse>, AppError> {
+    require_permission(&state, claims.sub, Permission::ViewAuditLogs).await?;
+
+    let filter = query.to_filter(50, 500);
+    let page = query_audit_logs(&state.store, &filter).await?;
+    Ok(Json(page))
+}
+
+pub async fn export_audit_logs(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    Query(query): Query<AuditQuery>,
+) -> Result<axum::response::Response, AppError> {
+    use axum::{
+        http::{StatusCode, header},
+        response::IntoResponse,
+    };
+
+    require_permission(&state, claims.sub, Permission::ViewAuditLogs).await?;
+
+    let format = query
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+    if format != "csv" && format != "json" {
+        return Err(AppError::BadRequest(
+            "format must be 'csv' or 'json'".to_string(),
+        ));
     }
+
+    let filter = query.to_filter(5000, 5000);
+    let page = query_audit_logs(&state.store, &filter).await?;
+
+    let _ = record_audit_event_ex(
+        &state.store,
+        Some(claims.sub),
+        Some(claims.dev),
+        "admin.export_audit_logs",
+        shared_protocol::auth::AuditCategory::Admin,
+        shared_protocol::auth::AuditSeverity::Warning,
+        shared_protocol::auth::AuditOutcome::Success,
+        "audit_log",
+        None,
+        serde_json::json!({
+            "format": format,
+            "exported_count": page.items.len(),
+            "q": filter.q,
+            "category": filter.category.map(|c| c.as_str()),
+            "severity": filter.severity.map(|s| s.as_str()),
+            "outcome": filter.outcome.map(|o| o.as_str()),
+        }),
+    )
+    .await;
+
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    if format == "json" {
+        let body = serde_json::to_string_pretty(&page.items)
+            .map_err(|e| AppError::Internal(format!("serialize audit export failed: {e}")))?;
+        let disposition = format!("attachment; filename=\"bvdkkh-audit-logs-{stamp}.json\"");
+        Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            body,
+        )
+            .into_response())
+    } else {
+        let csv = render_audit_logs_csv(&page.items);
+        let disposition = format!("attachment; filename=\"bvdkkh-audit-logs-{stamp}.csv\"");
+        Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, disposition),
+            ],
+            csv,
+        )
+            .into_response())
+    }
+}
+
+pub async fn verify_audit_logs(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+) -> Result<Json<shared_protocol::auth::AuditChainVerifyResponse>, AppError> {
+    require_permission(&state, claims.sub, Permission::ViewAuditLogs).await?;
+
+    let report = verify_audit_chain(&state.store).await?;
+    let severity = if report.valid {
+        shared_protocol::auth::AuditSeverity::Info
+    } else {
+        shared_protocol::auth::AuditSeverity::Critical
+    };
+    let outcome = if report.valid {
+        shared_protocol::auth::AuditOutcome::Success
+    } else {
+        shared_protocol::auth::AuditOutcome::Failure
+    };
+
+    let _ = record_audit_event_ex(
+        &state.store,
+        Some(claims.sub),
+        Some(claims.dev),
+        "admin.verify_audit_chain",
+        shared_protocol::auth::AuditCategory::Security,
+        severity,
+        outcome,
+        "audit_log",
+        report.first_broken_id,
+        serde_json::json!({
+            "valid": report.valid,
+            "checked_count": report.checked_count,
+            "legacy_count": report.legacy_count,
+            "first_broken_seq": report.first_broken_seq,
+        }),
+    )
+    .await;
+
+    Ok(Json(report))
 }

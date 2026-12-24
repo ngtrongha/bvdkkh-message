@@ -8,6 +8,15 @@
 https://:443 {
     tls /etc/caddy/certs/server.crt /etc/caddy/certs/server.key
 
+    log {
+        output file /var/log/caddy/access.log {
+            roll_size 20mb
+            roll_keep 10
+            roll_keep_for 720h
+        }
+        format json
+    }
+
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
@@ -27,7 +36,9 @@ https://:443 {
     }
 
     handle /api/* {
-        reverse_proxy server:8080
+        reverse_proxy server:8080 {
+            header_up X-Real-IP {remote_host}
+        }
     }
 
     respond "BVDKKH Internal Messaging Gateway" 200

@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hooks/flutter_hooks.dart';
@@ -6,6 +9,7 @@ import 'package:hooks_riverpod/hooks_riverpod.dart';
 import '../../../core/config/app_build_info.dart';
 import '../../../core/services/app_storage_paths.dart';
 import '../../../core/services/avatar_picker_service.dart';
+import '../../../core/services/client_log_service.dart';
 import '../../../core/services/desktop_notification_service.dart';
 import '../../../core/services/desktop_system_service.dart';
 import '../../../core/services/sound_alert_service.dart';
@@ -1545,6 +1549,21 @@ class SettingsScreen extends HookConsumerWidget {
                       'BVDKKH-Message ${AppBuildInfo.displayVersion} (Air-Gapped LAN)',
                   tabular: true,
                 ),
+                const SizedBox(height: 8),
+                FutureBuilder<ClientLogStats>(
+                  future: ClientLogService.instance.getStats(),
+                  builder: (ctx, snap) {
+                    final stats = snap.data;
+                    final label = stats == null
+                        ? 'Đang kiểm tra...'
+                        : '${stats.fileCount} tệp • ${stats.formattedSize} (${stats.directoryPath})';
+                    return _DiagnosticRow(
+                      label: 'Nhật ký máy trạm',
+                      value: label,
+                      tabular: true,
+                    );
+                  },
+                ),
               ],
             ),
           ),
@@ -1554,6 +1573,51 @@ class SettingsScreen extends HookConsumerWidget {
               spacing: 10,
               runSpacing: 10,
               children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final now = DateTime.now();
+                    final stamp =
+                        '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}';
+                    final loc = await getSaveLocation(
+                      suggestedName: 'bvdkkh-client-diagnostics-$stamp.log',
+                    );
+                    if (loc == null) return;
+                    final saved = await ClientLogService.instance
+                        .exportDiagnosticBundle(
+                          loc.path,
+                          metadata: {
+                            'app_version': AppBuildInfo.displayVersion,
+                            'server_url': settings.lanServerUrl,
+                            'mode': auth.isLiveServerMode ? 'live' : 'preview',
+                            'employee_code': auth.user?.employeeCode ?? '-',
+                          },
+                        );
+                    showMessage('Đã xuất nhật ký chẩn đoán: ${saved.path}');
+                  },
+                  icon: const Icon(Icons.description_outlined, size: 17),
+                  label: const Text('Xuất nhật ký chẩn đoán'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final dir = await AppStoragePaths.logsDir();
+                    if (Platform.isWindows) {
+                      await Process.start('explorer.exe', [dir.path]);
+                    } else {
+                      await Clipboard.setData(ClipboardData(text: dir.path));
+                      showMessage('Đã sao chép đường dẫn thư mục log: ${dir.path}');
+                    }
+                  },
+                  icon: const Icon(Icons.folder_open_outlined, size: 17),
+                  label: const Text('Mở thư mục log'),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final removed = await ClientLogService.instance.clearLogs();
+                    showMessage('Đã dọn $removed tệp nhật ký máy trạm.');
+                  },
+                  icon: const Icon(Icons.auto_delete_outlined, size: 17),
+                  label: const Text('Dọn log cũ'),
+                ),
                 OutlinedButton.icon(
                   onPressed: () async {
                     final removed = await settingsCtrl.clearAllDrafts();

@@ -26,7 +26,7 @@ WORKDIR /app
 COPY --from=builder /src/target/release/hospital-chat-server /app/hospital-chat-server
 COPY --from=builder /src/services/server/migrations /app/migrations
 
-RUN chown -R appuser:appuser /app
+RUN mkdir -p /var/log/bvdkkh && chown -R appuser:appuser /app /var/log/bvdkkh
 USER appuser
 
 EXPOSE 8080

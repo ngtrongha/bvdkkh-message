@@ -18,6 +18,7 @@ abstract final class AppStoragePaths {
   static const String mediaCacheFolderName = 'media';
   static const String voiceCacheFolderName = 'voice';
   static const String updatesFolderName = 'updates';
+  static const String logsFolderName = 'logs';
   static const String databaseFileName = 'bvdkkh_chat.db';
 
   static Directory? _cachedRoot;
@@ -150,6 +151,8 @@ abstract final class AppStoragePaths {
       _ensureSubdir([cacheFolderName, voiceCacheFolderName]);
 
   static Future<Directory> updatesDir() => _ensureSubdir([updatesFolderName]);
+
+  static Future<Directory> logsDir() => _ensureSubdir([logsFolderName]);
 
   /// Deletes cached files inside `cache/media` and `cache/voice` without
   /// touching `prefs/` or `db/`. Returns the number of deleted entries.

@@ -167,23 +167,74 @@ Map<String, dynamic> _$ProvisionResultToJson(_ProvisionResult instance) =>
 _AuditLogEntry _$AuditLogEntryFromJson(Map<String, dynamic> json) =>
     _AuditLogEntry(
       id: json['id'] as String,
+      seqNo: (json['seqNo'] as num?)?.toInt() ?? 0,
       actorUserId: json['actorUserId'] as String?,
+      actorEmployeeCode: json['actorEmployeeCode'] as String?,
+      actorFullName: json['actorFullName'] as String?,
       actorDeviceId: json['actorDeviceId'] as String?,
+      actorIp: json['actorIp'] as String?,
+      userAgent: json['userAgent'] as String?,
+      requestId: json['requestId'] as String?,
+      category:
+          $enumDecodeNullable(_$AuditCategoryEnumMap, json['category']) ??
+          AuditCategory.system,
+      severity:
+          $enumDecodeNullable(_$AuditSeverityEnumMap, json['severity']) ??
+          AuditSeverity.info,
+      outcome:
+          $enumDecodeNullable(_$AuditOutcomeEnumMap, json['outcome']) ??
+          AuditOutcome.success,
       action: json['action'] as String,
       targetType: json['targetType'] as String,
       targetId: json['targetId'] as String?,
       metadataJson: json['metadataJson'] as String,
+      prevHash: json['prevHash'] as String? ?? '',
+      entryHash: json['entryHash'] as String? ?? '',
       createdAt: DateTime.parse(json['createdAt'] as String),
     );
 
 Map<String, dynamic> _$AuditLogEntryToJson(_AuditLogEntry instance) =>
     <String, dynamic>{
       'id': instance.id,
+      'seqNo': instance.seqNo,
       'actorUserId': instance.actorUserId,
+      'actorEmployeeCode': instance.actorEmployeeCode,
+      'actorFullName': instance.actorFullName,
       'actorDeviceId': instance.actorDeviceId,
+      'actorIp': instance.actorIp,
+      'userAgent': instance.userAgent,
+      'requestId': instance.requestId,
+      'category': _$AuditCategoryEnumMap[instance.category]!,
+      'severity': _$AuditSeverityEnumMap[instance.severity]!,
+      'outcome': _$AuditOutcomeEnumMap[instance.outcome]!,
       'action': instance.action,
       'targetType': instance.targetType,
       'targetId': instance.targetId,
       'metadataJson': instance.metadataJson,
+      'prevHash': instance.prevHash,
+      'entryHash': instance.entryHash,
       'createdAt': instance.createdAt.toIso8601String(),
     };
+
+const _$AuditCategoryEnumMap = {
+  AuditCategory.auth: 'auth',
+  AuditCategory.admin: 'admin',
+  AuditCategory.user: 'user',
+  AuditCategory.chat: 'chat',
+  AuditCategory.media: 'media',
+  AuditCategory.call: 'call',
+  AuditCategory.security: 'security',
+  AuditCategory.system: 'system',
+};
+
+const _$AuditSeverityEnumMap = {
+  AuditSeverity.info: 'info',
+  AuditSeverity.warning: 'warning',
+  AuditSeverity.critical: 'critical',
+};
+
+const _$AuditOutcomeEnumMap = {
+  AuditOutcome.success: 'success',
+  AuditOutcome.failure: 'failure',
+  AuditOutcome.denied: 'denied',
+};

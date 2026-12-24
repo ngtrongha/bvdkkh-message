@@ -1,6 +1,7 @@
 pub mod config;
 pub mod error;
 pub mod infra;
+pub mod logging;
 pub mod modules;
 pub mod realtime;
 pub mod security;
@@ -12,11 +13,10 @@ use crate::state::AppState;
 use axum::{
     Router,
     http::{HeaderValue, header},
+    middleware,
     routing::{delete, get, post, put},
 };
-use tower_http::{
-    limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer, trace::TraceLayer,
-};
+use tower_http::{limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer};
 
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
@@ -87,6 +87,18 @@ pub fn build_router(state: AppState) -> Router {
             put(admin::update_position).delete(admin::delete_position),
         )
         .route("/api/v1/admin/audit-logs", get(admin::list_audit_logs))
+        .route(
+            "/api/v1/admin/audit-logs/search",
+            get(admin::search_audit_logs),
+        )
+        .route(
+            "/api/v1/admin/audit-logs/export",
+            get(admin::export_audit_logs),
+        )
+        .route(
+            "/api/v1/admin/audit-logs/verify",
+            get(admin::verify_audit_logs),
+        )
         // Organization directory
         .route("/api/v1/org/departments", get(org::list_departments))
         .route("/api/v1/org/staff", get(org::list_staff))
@@ -136,6 +148,6 @@ pub fn build_router(state: AppState) -> Router {
             header::X_FRAME_OPTIONS,
             HeaderValue::from_static("DENY"),
         ))
-        .layer(TraceLayer::new_for_http())
+        .layer(middleware::from_fn(crate::logging::request_context_middleware))
         .with_state(state)
 }

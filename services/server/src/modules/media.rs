@@ -1,7 +1,8 @@
 use crate::error::AppError;
 use crate::infra::ClamScanOutcome;
 use crate::modules::access::resolve_user_access;
-use crate::modules::audit::record_audit_event;
+use crate::modules::audit::{record_audit_event_ex, record_security_event};
+use shared_protocol::auth::{AuditCategory, AuditOutcome, AuditSeverity};
 use crate::security::{RequireAuth, sha256_hex, validate_uploaded_file};
 use crate::state::AppState;
 use crate::store::DataStore;
@@ -99,7 +100,27 @@ pub async fn init_media_upload(
         .decode(req.header_base64.trim())
         .map_err(|_| AppError::BadRequest("Invalid base64 file header".to_string()))?;
 
-    let detected_mime = validate_uploaded_file(&req.filename, &header_bytes)?;
+    let detected_mime = match validate_uploaded_file(&req.filename, &header_bytes) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = record_security_event(
+                &state.store,
+                Some(claims.sub),
+                Some(claims.dev),
+                "media.upload_blocked",
+                AuditSeverity::Warning,
+                AuditOutcome::Denied,
+                "attachment",
+                None,
+                serde_json::json!({
+                    "filename": req.filename,
+                    "reason": err.to_string(),
+                }),
+            )
+            .await;
+            return Err(err);
+        }
+    };
     let attachment_id = Uuid::now_v7();
     let safe_name = sanitize_filename(&req.filename);
     let default_object_key = format!("attachments/{attachment_id}/{safe_name}");
@@ -224,7 +245,27 @@ pub async fn upload_media_content(
             "Uploaded SHA-256 digest does not match initialized sha256".to_string(),
         ));
     }
-    let mime_type = validate_uploaded_file(&original_filename, &bytes)?;
+    let mime_type = match validate_uploaded_file(&original_filename, &bytes) {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = record_security_event(
+                &state.store,
+                Some(claims.sub),
+                Some(claims.dev),
+                "media.upload_blocked",
+                AuditSeverity::Warning,
+                AuditOutcome::Denied,
+                "attachment",
+                Some(attachment_id),
+                serde_json::json!({
+                    "filename": original_filename,
+                    "reason": err.to_string(),
+                }),
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
     let scan_outcome = state.infra.scan_upload(&bytes).await?;
     if let ClamScanOutcome::Infected(sig) = &scan_outcome {
@@ -242,11 +283,14 @@ pub async fn upload_media_content(
                 .await;
             }
         }
-        let _ = record_audit_event(
+        let _ = record_audit_event_ex(
             &state.store,
             Some(claims.sub),
             Some(claims.dev),
             "media.malware_blocked",
+            AuditCategory::Security,
+            AuditSeverity::Critical,
+            AuditOutcome::Denied,
             "attachment",
             Some(attachment_id),
             serde_json::json!({ "filename": original_filename, "signature": sig }),
@@ -337,6 +381,18 @@ pub async fn download_media_content(
                     && !is_room_member
                     && !viewer.has_permission(Permission::ManageUsers)
                 {
+                    let _ = record_security_event(
+                        &state.store,
+                        Some(claims.sub),
+                        Some(claims.dev),
+                        "media.download_denied",
+                        AuditSeverity::Warning,
+                        AuditOutcome::Denied,
+                        "attachment",
+                        Some(attachment_id),
+                        serde_json::json!({ "reason": "not_authorized" }),
+                    )
+                    .await;
                     return Err(AppError::Forbidden(
                         "Not authorized to download this attachment".to_string(),
                     ));
@@ -358,6 +414,18 @@ pub async fn download_media_content(
     if let DataStore::Memory(mem) = &state.store {
         let accessible = mem.is_attachment_accessible_to(attachment_id, claims.sub).await;
         if !accessible && !viewer.has_permission(Permission::ManageUsers) {
+            let _ = record_security_event(
+                &state.store,
+                Some(claims.sub),
+                Some(claims.dev),
+                "media.download_denied",
+                AuditSeverity::Warning,
+                AuditOutcome::Denied,
+                "attachment",
+                Some(attachment_id),
+                serde_json::json!({ "reason": "not_authorized" }),
+            )
+            .await;
             return Err(AppError::Forbidden(
                 "Not authorized to download this attachment".to_string(),
             ));
@@ -365,6 +433,18 @@ pub async fn download_media_content(
     }
 
     if scan_status == "infected" {
+        let _ = record_security_event(
+            &state.store,
+            Some(claims.sub),
+            Some(claims.dev),
+            "media.download_denied",
+            AuditSeverity::Critical,
+            AuditOutcome::Denied,
+            "attachment",
+            Some(attachment_id),
+            serde_json::json!({ "reason": "infected" }),
+        )
+        .await;
         return Err(AppError::Forbidden(
             "This file was flagged as infected and cannot be downloaded".to_string(),
         ));
@@ -380,6 +460,24 @@ pub async fn download_media_content(
     } else {
         mem_bytes.ok_or_else(|| AppError::NotFound("Attachment content not uploaded".to_string()))?
     };
+
+    let _ = record_audit_event_ex(
+        &state.store,
+        Some(claims.sub),
+        Some(claims.dev),
+        "media.download",
+        AuditCategory::Media,
+        AuditSeverity::Info,
+        AuditOutcome::Success,
+        "attachment",
+        Some(attachment_id),
+        serde_json::json!({
+            "filename": original_filename,
+            "size_bytes": size_bytes,
+            "scan_status": scan_status,
+        }),
+    )
+    .await;
 
     Ok(Json(MediaDownloadResponse {
         attachment_id,

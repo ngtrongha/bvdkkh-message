@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:drift/drift.dart';
 
+import '../../core/services/client_log_service.dart';
 import '../../domain/models/message.dart';
 import '../../domain/models/message_media_codec.dart';
 import '../../domain/models/staff_user.dart';
@@ -62,9 +63,23 @@ class RealtimeSyncService {
   }) async {
     await disconnect();
     final wsUrl = toWsUrl(baseUrl);
+    ClientLogService.instance.info('ws', 'Connecting WebSocket to $wsUrl');
     _sub = _rustCore
         .connectWsStream(wsUrl: wsUrl, bearerToken: accessToken)
-        .listen(handleIncomingJsonForTesting);
+        .listen(
+          handleIncomingJsonForTesting,
+          onError: (Object err, StackTrace st) {
+            ClientLogService.instance.error(
+              'ws',
+              'WebSocket stream error',
+              error: err,
+              stackTrace: st,
+            );
+          },
+          onDone: () {
+            ClientLogService.instance.info('ws', 'WebSocket stream closed');
+          },
+        );
     await drainOutbox();
   }
 
@@ -218,8 +233,12 @@ class RealtimeSyncService {
         default:
           break;
       }
-    } catch (_) {
-      // Ignore malformed frame safely
+    } catch (err) {
+      ClientLogService.instance.warn(
+        'ws',
+        'Ignored malformed WebSocket frame',
+        error: err,
+      );
     }
   }
 

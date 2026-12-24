@@ -1,5 +1,7 @@
+import 'dart:convert';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:uuid/uuid.dart';
 
@@ -851,65 +853,567 @@ final adminUsersProvider =
       AdminUsersController.new,
     );
 
-class AuditLogsController extends Notifier<List<AuditLogEntry>> {
+final class AuditLogsState {
+  const AuditLogsState({
+    this.entries = const <AuditLogEntry>[],
+    this.total = 0,
+    this.hasMore = false,
+    this.isLoading = false,
+    this.isVerifying = false,
+    this.isExporting = false,
+    this.errorMessage,
+    this.filter = const AuditLogFilter(),
+    this.summary = const AuditLogSummary(),
+    this.verifyResult,
+  });
+
+  final List<AuditLogEntry> entries;
+  final int total;
+  final bool hasMore;
+  final bool isLoading;
+  final bool isVerifying;
+  final bool isExporting;
+  final String? errorMessage;
+  final AuditLogFilter filter;
+  final AuditLogSummary summary;
+  final AuditChainVerifyResult? verifyResult;
+
+  AuditLogsState copyWith({
+    List<AuditLogEntry>? entries,
+    int? total,
+    bool? hasMore,
+    bool? isLoading,
+    bool? isVerifying,
+    bool? isExporting,
+    String? errorMessage,
+    bool clearError = false,
+    AuditLogFilter? filter,
+    AuditLogSummary? summary,
+    AuditChainVerifyResult? verifyResult,
+    bool clearVerify = false,
+  }) {
+    return AuditLogsState(
+      entries: entries ?? this.entries,
+      total: total ?? this.total,
+      hasMore: hasMore ?? this.hasMore,
+      isLoading: isLoading ?? this.isLoading,
+      isVerifying: isVerifying ?? this.isVerifying,
+      isExporting: isExporting ?? this.isExporting,
+      errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
+      filter: filter ?? this.filter,
+      summary: summary ?? this.summary,
+      verifyResult: clearVerify ? null : (verifyResult ?? this.verifyResult),
+    );
+  }
+}
+
+const String _auditGenesisHash =
+    '0000000000000000000000000000000000000000000000000000000000000000';
+
+String _computeLocalAuditHash({
+  required int seqNo,
+  required String prevHash,
+  required String id,
+  required DateTime createdAt,
+  String? actorUserId,
+  String? actorDeviceId,
+  String? actorIp,
+  required String action,
+  required AuditCategory category,
+  required AuditSeverity severity,
+  required AuditOutcome outcome,
+  required String targetType,
+  String? targetId,
+  String? requestId,
+  required String metadataJson,
+}) {
+  final payload = [
+    'v1',
+    '$seqNo',
+    prevHash,
+    id,
+    '${createdAt.millisecondsSinceEpoch}',
+    actorUserId ?? '',
+    actorDeviceId ?? '',
+    actorIp ?? '',
+    action,
+    category.wireValue,
+    severity.wireValue,
+    outcome.wireValue,
+    targetType,
+    targetId ?? '',
+    requestId ?? '',
+    metadataJson,
+  ].join('|');
+  return sha256.convert(utf8.encode(payload)).toString();
+}
+
+String _escapeLocalCsvCell(String raw) {
+  final neutralized = RegExp(r'^[=+\-@\t\r]').hasMatch(raw) ? "'$raw" : raw;
+  return '"${neutralized.replaceAll('"', '""')}"';
+}
+
+class AuditLogsController extends Notifier<AuditLogsState> {
+  static const int _pageSize = 50;
+
+  final List<AuditLogEntry> _previewStore = <AuditLogEntry>[];
+
+  AuditLogEntry _makeChainedPreviewEntry({
+    required int seqNo,
+    required String prevHash,
+    required String id,
+    String? actorEmployeeCode,
+    String? actorFullName,
+    String? actorIp,
+    String? userAgent,
+    String? requestId,
+    required AuditCategory category,
+    required AuditSeverity severity,
+    required AuditOutcome outcome,
+    required String action,
+    required String targetType,
+    String? targetId,
+    required String metadataJson,
+    required DateTime createdAt,
+  }) {
+    final truncated = DateTime.fromMillisecondsSinceEpoch(
+      createdAt.millisecondsSinceEpoch,
+      isUtc: true,
+    );
+    final hash = _computeLocalAuditHash(
+      seqNo: seqNo,
+      prevHash: prevHash,
+      id: id,
+      createdAt: truncated,
+      actorIp: actorIp,
+      action: action,
+      category: category,
+      severity: severity,
+      outcome: outcome,
+      targetType: targetType,
+      targetId: targetId,
+      requestId: requestId,
+      metadataJson: metadataJson,
+    );
+    return AuditLogEntry(
+      id: id,
+      seqNo: seqNo,
+      actorEmployeeCode: actorEmployeeCode,
+      actorFullName: actorFullName,
+      actorIp: actorIp,
+      userAgent: userAgent,
+      requestId: requestId,
+      category: category,
+      severity: severity,
+      outcome: outcome,
+      action: action,
+      targetType: targetType,
+      targetId: targetId,
+      metadataJson: metadataJson,
+      prevHash: prevHash,
+      entryHash: hash,
+      createdAt: truncated,
+    );
+  }
+
+  void _seedPreviewIfEmpty() {
+    if (_previewStore.isNotEmpty) return;
+    final now = DateTime.now().toUtc();
+    final e1 = _makeChainedPreviewEntry(
+      seqNo: 1,
+      prevHash: _auditGenesisHash,
+      id: 'audit-seed-1',
+      actorEmployeeCode: 'ADMIN001',
+      actorFullName: 'Quản trị viên CNTT',
+      actorIp: '10.0.2.15',
+      userAgent: 'BVDKKH-Message/0.1.0 (Windows)',
+      requestId: 'req-seed-0001',
+      category: AuditCategory.admin,
+      severity: AuditSeverity.info,
+      outcome: AuditOutcome.success,
+      action: 'admin.provision_user',
+      targetType: 'user',
+      metadataJson: '{"employee_code":"DD0108","role":"nurse"}',
+      createdAt: now.subtract(const Duration(hours: 4)),
+    );
+    final e2 = _makeChainedPreviewEntry(
+      seqNo: 2,
+      prevHash: e1.entryHash,
+      id: 'audit-seed-2',
+      actorEmployeeCode: 'BS0012',
+      actorFullName: 'BS. Nguyễn Lan Anh',
+      actorIp: '10.0.2.42',
+      userAgent: 'BVDKKH-Message/0.1.0 (Windows)',
+      requestId: 'req-seed-0002',
+      category: AuditCategory.auth,
+      severity: AuditSeverity.warning,
+      outcome: AuditOutcome.failure,
+      action: 'auth.login_failed',
+      targetType: 'user',
+      metadataJson: '{"employee_code":"BS0012","reason":"invalid_password"}',
+      createdAt: now.subtract(const Duration(hours: 1)),
+    );
+    final e3 = _makeChainedPreviewEntry(
+      seqNo: 3,
+      prevHash: e2.entryHash,
+      id: 'audit-seed-3',
+      actorEmployeeCode: 'ADMIN001',
+      actorFullName: 'Quản trị viên CNTT',
+      actorIp: '10.0.2.15',
+      userAgent: 'BVDKKH-Message/0.1.0 (Windows)',
+      requestId: 'req-seed-0003',
+      category: AuditCategory.auth,
+      severity: AuditSeverity.info,
+      outcome: AuditOutcome.success,
+      action: 'auth.login',
+      targetType: 'user',
+      metadataJson: '{"employee_code":"ADMIN001","platform":"windows"}',
+      createdAt: now.subtract(const Duration(minutes: 15)),
+    );
+    _previewStore.addAll([e1, e2, e3]);
+  }
+
+  AuditLogsState _buildPreviewState(AuditLogFilter filter) {
+    final cutoff = DateTime.now().toUtc().subtract(const Duration(hours: 24));
+    var total24h = 0;
+    var critical24h = 0;
+    var warning24h = 0;
+    var failure24h = 0;
+    for (final e in _previewStore) {
+      if (!e.createdAt.isBefore(cutoff)) {
+        total24h++;
+        if (e.severity == AuditSeverity.critical) critical24h++;
+        if (e.severity == AuditSeverity.warning) warning24h++;
+        if (e.outcome != AuditOutcome.success) failure24h++;
+      }
+    }
+
+    final q = filter.query.trim().toLowerCase();
+    final filtered = _previewStore.reversed.where((e) {
+      if (filter.category != null && e.category != filter.category) return false;
+      if (filter.severity != null && e.severity != filter.severity) return false;
+      if (filter.outcome != null && e.outcome != filter.outcome) return false;
+      if (filter.from != null && e.createdAt.isBefore(filter.from!)) {
+        return false;
+      }
+      if (filter.to != null && e.createdAt.isAfter(filter.to!)) return false;
+      if (q.isNotEmpty) {
+        final hay = [
+          e.action,
+          e.targetType,
+          e.metadataJson,
+          e.requestId ?? '',
+          e.actorIp ?? '',
+          e.actorEmployeeCode ?? '',
+          e.actorFullName ?? '',
+        ].join(' ').toLowerCase();
+        if (!hay.contains(q)) return false;
+      }
+      return true;
+    }).toList();
+
+    return state.copyWith(
+      entries: filtered,
+      total: filtered.length,
+      hasMore: false,
+      isLoading: false,
+      clearError: true,
+      filter: filter,
+      summary: AuditLogSummary(
+        total24h: total24h,
+        critical24h: critical24h,
+        warning24h: warning24h,
+        failure24h: failure24h,
+      ),
+    );
+  }
+
   @override
-  List<AuditLogEntry> build() {
+  AuditLogsState build() {
     final isLive = ref.watch(
       authControllerProvider.select((s) => s.isLiveServerMode),
     );
-    if (isLive) return const <AuditLogEntry>[];
-    return [
-      AuditLogEntry(
-        id: 'audit-seed-1',
-        action: 'auth.login',
-        targetType: 'user',
-        metadataJson: '{"employee_code":"ADMIN001","platform":"windows"}',
-        createdAt: DateTime.now().subtract(const Duration(minutes: 15)),
+    if (isLive) {
+      return const AuditLogsState();
+    }
+    _seedPreviewIfEmpty();
+    final cutoff = DateTime.now().toUtc().subtract(const Duration(hours: 24));
+    final items = _previewStore.reversed.toList();
+    return AuditLogsState(
+      entries: items,
+      total: items.length,
+      hasMore: false,
+      summary: AuditLogSummary(
+        total24h: items.where((e) => !e.createdAt.isBefore(cutoff)).length,
+        critical24h: items
+            .where((e) => e.severity == AuditSeverity.critical)
+            .length,
+        warning24h: items
+            .where((e) => e.severity == AuditSeverity.warning)
+            .length,
+        failure24h: items.where((e) => e.outcome != AuditOutcome.success).length,
       ),
-      AuditLogEntry(
-        id: 'audit-seed-2',
-        action: 'admin.provision_user',
-        targetType: 'user',
-        metadataJson: '{"employee_code":"DD0108","role":"nurse"}',
-        createdAt: DateTime.now().subtract(const Duration(hours: 4)),
-      ),
-    ];
+    );
   }
 
   void append({
     required String action,
     required String targetType,
     required String metadata,
+    AuditSeverity severity = AuditSeverity.info,
+    AuditOutcome outcome = AuditOutcome.success,
   }) {
-    state = [
-      AuditLogEntry(
-        id: const Uuid().v4(),
-        action: action,
-        targetType: targetType,
-        metadataJson: metadata,
-        createdAt: DateTime.now(),
-      ),
-      ...state,
-    ];
+    final last = _previewStore.isEmpty ? null : _previewStore.last;
+    final entry = _makeChainedPreviewEntry(
+      seqNo: (last?.seqNo ?? 0) + 1,
+      prevHash: last?.entryHash ?? _auditGenesisHash,
+      id: const Uuid().v4(),
+      actorEmployeeCode: 'ADMIN001',
+      actorFullName: 'Quản trị viên CNTT',
+      actorIp: '127.0.0.1',
+      userAgent: 'BVDKKH-Message (Preview)',
+      requestId: 'req-${const Uuid().v4().substring(0, 8)}',
+      category: AuditCategory.inferFromAction(action),
+      severity: severity,
+      outcome: outcome,
+      action: action,
+      targetType: targetType,
+      metadataJson: metadata,
+      createdAt: DateTime.now().toUtc(),
+    );
+    _previewStore.add(entry);
+    state = _buildPreviewState(state.filter);
   }
 
-  Future<void> refreshFromServer() async {
+  Future<void> applyFilter(AuditLogFilter filter) async {
+    state = state.copyWith(filter: filter);
+    await refreshFromServer(filterOverride: filter);
+  }
+
+  Future<void> resetFilters() async {
+    const empty = AuditLogFilter();
+    state = state.copyWith(filter: empty);
+    await refreshFromServer(filterOverride: empty);
+  }
+
+  Future<void> refreshFromServer({AuditLogFilter? filterOverride}) async {
+    final activeFilter = filterOverride ?? state.filter;
+    final auth = ref.read(authControllerProvider);
+    if (!auth.isLiveServerMode || auth.accessToken == null) {
+      state = _buildPreviewState(activeFilter);
+      return;
+    }
+
+    state = state.copyWith(
+      isLoading: true,
+      clearError: true,
+      filter: activeFilter,
+    );
+    try {
+      final prefs = ref.read(appPreferencesProvider);
+      final page = await ref
+          .read(hospitalApiClientProvider)
+          .adminSearchAuditLogs(
+            baseUrl: prefs.lanServerUrl,
+            accessToken: auth.accessToken!,
+            filter: activeFilter,
+            limit: _pageSize,
+            offset: 0,
+          );
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        entries: page.items,
+        total: page.total,
+        hasMore: page.hasMore,
+        summary: page.summary,
+        isLoading: false,
+        clearError: true,
+      );
+    } catch (err) {
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        isLoading: false,
+        errorMessage: 'Không thể tải nhật ký kiểm toán: $err',
+      );
+    }
+  }
+
+  Future<void> loadMore() async {
+    if (state.isLoading || !state.hasMore) return;
     final auth = ref.read(authControllerProvider);
     if (!auth.isLiveServerMode || auth.accessToken == null) return;
-    final prefs = ref.read(appPreferencesProvider);
-    final logs = await ref
-        .read(hospitalApiClientProvider)
-        .adminListAuditLogs(
-          baseUrl: prefs.lanServerUrl,
-          accessToken: auth.accessToken!,
+
+    state = state.copyWith(isLoading: true, clearError: true);
+    try {
+      final prefs = ref.read(appPreferencesProvider);
+      final page = await ref
+          .read(hospitalApiClientProvider)
+          .adminSearchAuditLogs(
+            baseUrl: prefs.lanServerUrl,
+            accessToken: auth.accessToken!,
+            filter: state.filter,
+            limit: _pageSize,
+            offset: state.entries.length,
+          );
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        entries: [...state.entries, ...page.items],
+        total: page.total,
+        hasMore: page.hasMore,
+        summary: page.summary,
+        isLoading: false,
+      );
+    } catch (err) {
+      if (!ref.mounted) return;
+      state = state.copyWith(
+        isLoading: false,
+        errorMessage: 'Không thể tải thêm nhật ký: $err',
+      );
+    }
+  }
+
+  Future<AuditChainVerifyResult> verifyIntegrity() async {
+    final auth = ref.read(authControllerProvider);
+    if (!auth.isLiveServerMode || auth.accessToken == null) {
+      var expectedPrev = _auditGenesisHash;
+      var expectedSeq = 1;
+      for (final e in _previewStore) {
+        final computed = _computeLocalAuditHash(
+          seqNo: e.seqNo,
+          prevHash: e.prevHash,
+          id: e.id,
+          createdAt: e.createdAt,
+          actorUserId: e.actorUserId,
+          actorDeviceId: e.actorDeviceId,
+          actorIp: e.actorIp,
+          action: e.action,
+          category: e.category,
+          severity: e.severity,
+          outcome: e.outcome,
+          targetType: e.targetType,
+          targetId: e.targetId,
+          requestId: e.requestId,
+          metadataJson: e.metadataJson,
         );
-    if (ref.mounted) {
-      state = logs;
+        if (e.seqNo != expectedSeq ||
+            e.prevHash != expectedPrev ||
+            e.entryHash != computed) {
+          final broken = AuditChainVerifyResult(
+            valid: false,
+            checkedCount: expectedSeq - 1,
+            firstBrokenSeq: e.seqNo,
+            firstBrokenId: e.id,
+            latestSeq: expectedSeq - 1,
+            latestHash: expectedPrev,
+            message: 'Phát hiện dữ liệu không toàn vẹn tại seq #${e.seqNo}',
+          );
+          state = state.copyWith(verifyResult: broken);
+          return broken;
+        }
+        expectedPrev = e.entryHash;
+        expectedSeq++;
+      }
+      final ok = AuditChainVerifyResult(
+        valid: true,
+        checkedCount: _previewStore.length,
+        latestSeq: _previewStore.isEmpty ? 0 : _previewStore.last.seqNo,
+        latestHash: _previewStore.isEmpty ? null : _previewStore.last.entryHash,
+        message:
+            'Chuỗi băm SHA-256 toàn vẹn (${_previewStore.length} bản ghi xem trước).',
+      );
+      state = state.copyWith(verifyResult: ok);
+      return ok;
+    }
+
+    state = state.copyWith(isVerifying: true, clearError: true);
+    try {
+      final prefs = ref.read(appPreferencesProvider);
+      final res = await ref
+          .read(hospitalApiClientProvider)
+          .adminVerifyAuditChain(
+            baseUrl: prefs.lanServerUrl,
+            accessToken: auth.accessToken!,
+          );
+      if (!ref.mounted) return res;
+      state = state.copyWith(isVerifying: false, verifyResult: res);
+      await refreshFromServer();
+      return res;
+    } catch (err) {
+      if (!ref.mounted) rethrow;
+      state = state.copyWith(
+        isVerifying: false,
+        errorMessage: 'Không thể kiểm tra toàn vẹn: $err',
+      );
+      rethrow;
+    }
+  }
+
+  Future<String> exportLogs({required String format}) async {
+    final auth = ref.read(authControllerProvider);
+    if (!auth.isLiveServerMode || auth.accessToken == null) {
+      if (format == 'json') {
+        return const JsonEncoder.withIndent('  ').convert(
+          state.entries.map((e) => e.toJson()).toList(),
+        );
+      }
+      final buf = StringBuffer('\uFEFF')
+        ..write(
+          'seq_no,created_at,severity,outcome,category,action,actor_employee_code,actor_full_name,actor_ip,request_id,target_type,metadata_json,prev_hash,entry_hash\r\n',
+        );
+      for (final e in state.entries) {
+        buf
+          ..write(
+            [
+              '${e.seqNo}',
+              e.createdAt.toUtc().toIso8601String(),
+              e.severity.wireValue,
+              e.outcome.wireValue,
+              e.category.wireValue,
+              e.action,
+              e.actorEmployeeCode ?? '',
+              e.actorFullName ?? '',
+              e.actorIp ?? '',
+              e.requestId ?? '',
+              e.targetType,
+              e.metadataJson,
+              e.prevHash,
+              e.entryHash,
+            ].map(_escapeLocalCsvCell).join(','),
+          )
+          ..write('\r\n');
+      }
+      return buf.toString();
+    }
+
+    state = state.copyWith(isExporting: true, clearError: true);
+    try {
+      final prefs = ref.read(appPreferencesProvider);
+      final data = await ref
+          .read(hospitalApiClientProvider)
+          .adminExportAuditLogs(
+            baseUrl: prefs.lanServerUrl,
+            accessToken: auth.accessToken!,
+            filter: state.filter,
+            format: format,
+          );
+      if (ref.mounted) {
+        state = state.copyWith(isExporting: false);
+        await refreshFromServer();
+      }
+      return data;
+    } catch (err) {
+      if (ref.mounted) {
+        state = state.copyWith(
+          isExporting: false,
+          errorMessage: 'Không thể xuất nhật ký kiểm toán: $err',
+        );
+      }
+      rethrow;
     }
   }
 }
 
 final auditLogsProvider =
-    NotifierProvider<AuditLogsController, List<AuditLogEntry>>(
+    NotifierProvider<AuditLogsController, AuditLogsState>(
       AuditLogsController.new,
     );

@@ -23,6 +23,10 @@ pub struct AppConfig {
     pub access_token_ttl_seconds: i64,
     pub max_body_bytes: usize,
     pub releases_dir: PathBuf,
+    pub log_dir: Option<PathBuf>,
+    pub log_format: String,
+    pub log_retention_days: u32,
+    pub log_max_file_mb: u64,
     pub is_production: bool,
 }
 
@@ -50,6 +54,10 @@ impl Default for AppConfig {
             access_token_ttl_seconds: 900,
             max_body_bytes: 35 * 1024 * 1024,
             releases_dir: PathBuf::from("./releases"),
+            log_dir: None,
+            log_format: "json".to_string(),
+            log_retention_days: 30,
+            log_max_file_mb: 50,
             is_production: false,
         }
     }
@@ -99,6 +107,19 @@ impl AppConfig {
             releases_dir: non_empty_env("RELEASES_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("./releases")),
+            log_dir: non_empty_env("LOG_DIR").map(PathBuf::from),
+            log_format: non_empty_env("LOG_FORMAT")
+                .unwrap_or_else(|| "json".to_string()),
+            log_retention_days: env::var("LOG_RETENTION_DAYS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &u32| *v > 0)
+                .unwrap_or(30),
+            log_max_file_mb: env::var("LOG_MAX_FILE_MB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|v: &u64| *v > 0)
+                .unwrap_or(50),
             is_production: env_mode.eq_ignore_ascii_case("production"),
         }
     }

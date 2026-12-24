@@ -2,24 +2,20 @@ use hospital_chat_server::{
     build_router,
     config::AppConfig,
     infra::{ClamAvClient, InfraContext, MinioClient, ValkeyClient},
+    logging::init_logging,
     state::{AppState, SecurityContext},
     store::{MemoryStore, bootstrap_postgres_if_empty},
 };
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = dotenvy::dotenv();
 
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,tower_http=info".into()))
-        .with(tracing_subscriber::fmt::layer().json())
-        .init();
-
     let config = AppConfig::from_env();
+    init_logging(&config);
     let security = SecurityContext::from_config(&config)?;
 
     let mut state = match &config.database_url {
@@ -119,9 +115,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = config.bind_addr.parse()?;
     let app = build_router(state);
 
-    tracing::info!(%addr, air_gapped = true, "hospital-chat-server listening");
+    tracing::info!(
+        %addr,
+        air_gapped = true,
+        log_dir = ?config.log_dir,
+        log_format = %config.log_format,
+        log_retention_days = config.log_retention_days,
+        "hospital-chat-server listening"
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import '../../core/services/client_log_service.dart';
 import '../../domain/models/admin_models.dart';
 import '../../domain/models/conversation.dart';
 import '../../domain/models/department.dart';
@@ -167,6 +168,11 @@ class HospitalApiClient {
         : trimmed;
   }
 
+  String _safeLogPath(String path) {
+    final qIdx = path.indexOf('?');
+    return qIdx == -1 ? path : path.substring(0, qIdx);
+  }
+
   Future<Map<String, dynamic>> _callJsonObject({
     required String baseUrl,
     required String method,
@@ -174,21 +180,46 @@ class HospitalApiClient {
     String? bearerToken,
     Map<String, dynamic>? body,
   }) async {
-    final res = await _rustCore.lanHttpRequest(
-      method: method,
-      url: '${_normalizeBaseUrl(baseUrl)}$path',
-      bearerToken: bearerToken,
-      bodyJson: body == null ? null : jsonEncode(body),
-    );
+    final safePath = _safeLogPath(path);
+    final LanHttpResult res;
+    try {
+      res = await _rustCore.lanHttpRequest(
+        method: method,
+        url: '${_normalizeBaseUrl(baseUrl)}$path',
+        bearerToken: bearerToken,
+        bodyJson: body == null ? null : jsonEncode(body),
+      );
+    } catch (err, st) {
+      ClientLogService.instance.error(
+        'api',
+        '$method $safePath transport error',
+        error: err,
+        stackTrace: st,
+      );
+      rethrow;
+    }
     final decoded = res.body.isEmpty
         ? <String, dynamic>{}
         : jsonDecode(res.body) as Map<String, dynamic>;
     if (res.statusCode >= 400) {
       final errObj = decoded['error'] as Map<String, dynamic>?;
-      throw HospitalApiException(
-        res.statusCode,
-        errObj?['message'] as String? ?? 'Yêu cầu thất bại (${res.statusCode})',
-      );
+      final reqId = errObj?['request_id'] as String?;
+      final msg =
+          errObj?['message'] as String? ?? 'Yêu cầu thất bại (${res.statusCode})';
+      if (res.statusCode >= 500) {
+        ClientLogService.instance.error(
+          'api',
+          '$method $safePath -> HTTP ${res.statusCode}: $msg',
+          requestId: reqId,
+        );
+      } else {
+        ClientLogService.instance.warn(
+          'api',
+          '$method $safePath -> HTTP ${res.statusCode}: $msg',
+          requestId: reqId,
+        );
+      }
+      throw HospitalApiException(res.statusCode, msg);
     }
     return decoded;
   }
@@ -200,13 +231,29 @@ class HospitalApiClient {
     required String bearerToken,
     Map<String, dynamic>? body,
   }) async {
-    final res = await _rustCore.lanHttpRequest(
-      method: method,
-      url: '${_normalizeBaseUrl(baseUrl)}$path',
-      bearerToken: bearerToken,
-      bodyJson: body == null ? null : jsonEncode(body),
-    );
+    final safePath = _safeLogPath(path);
+    final LanHttpResult res;
+    try {
+      res = await _rustCore.lanHttpRequest(
+        method: method,
+        url: '${_normalizeBaseUrl(baseUrl)}$path',
+        bearerToken: bearerToken,
+        bodyJson: body == null ? null : jsonEncode(body),
+      );
+    } catch (err, st) {
+      ClientLogService.instance.error(
+        'api',
+        '$method $safePath transport error',
+        error: err,
+        stackTrace: st,
+      );
+      rethrow;
+    }
     if (res.statusCode >= 400) {
+      ClientLogService.instance.warn(
+        'api',
+        '$method $safePath -> HTTP ${res.statusCode}',
+      );
       throw HospitalApiException(res.statusCode, res.body);
     }
     return res.body.isEmpty ? const [] : jsonDecode(res.body) as List<dynamic>;
@@ -1094,27 +1141,157 @@ class HospitalApiClient {
     );
   }
 
+  AuditLogEntry _parseAuditLogEntry(Map<String, dynamic> m) => AuditLogEntry(
+    id: m['id'] as String,
+    seqNo: (m['seq_no'] as num?)?.toInt() ?? 0,
+    actorUserId: m['actor_user_id'] as String?,
+    actorEmployeeCode: m['actor_employee_code'] as String?,
+    actorFullName: m['actor_full_name'] as String?,
+    actorDeviceId: m['actor_device_id'] as String?,
+    actorIp: m['actor_ip'] as String?,
+    userAgent: m['user_agent'] as String?,
+    requestId: m['request_id'] as String?,
+    category: AuditCategory.fromWire(m['category'] as String?),
+    severity: AuditSeverity.fromWire(m['severity'] as String?),
+    outcome: AuditOutcome.fromWire(m['outcome'] as String?),
+    action: m['action'] as String,
+    targetType: m['target_type'] as String,
+    targetId: m['target_id'] as String?,
+    metadataJson: m['metadata_json'] as String? ?? '{}',
+    prevHash: m['prev_hash'] as String? ?? '',
+    entryHash: m['entry_hash'] as String? ?? '',
+    createdAt: DateTime.parse(m['created_at'] as String),
+  );
+
+  String _buildAuditQueryString(
+    AuditLogFilter? filter, {
+    int? limit,
+    int? offset,
+    String? format,
+  }) {
+    final params = <String, String>{};
+    if (limit != null) params['limit'] = '$limit';
+    if (offset != null && offset > 0) params['offset'] = '$offset';
+    if (format != null && format.isNotEmpty) params['format'] = format;
+    if (filter != null) {
+      final q = filter.query.trim();
+      if (q.isNotEmpty) params['q'] = q;
+      if (filter.category != null) {
+        params['category'] = filter.category!.wireValue;
+      }
+      if (filter.severity != null) {
+        params['severity'] = filter.severity!.wireValue;
+      }
+      if (filter.outcome != null) {
+        params['outcome'] = filter.outcome!.wireValue;
+      }
+      if (filter.from != null) {
+        params['from'] = filter.from!.toUtc().toIso8601String();
+      }
+      if (filter.to != null) {
+        params['to'] = filter.to!.toUtc().toIso8601String();
+      }
+    }
+    if (params.isEmpty) return '';
+    return '?${Uri(queryParameters: params).query}';
+  }
+
   Future<List<AuditLogEntry>> adminListAuditLogs({
     required String baseUrl,
     required String accessToken,
+    AuditLogFilter? filter,
+    int limit = 100,
   }) async {
+    final qs = _buildAuditQueryString(filter, limit: limit);
     final list = await _callJsonList(
       baseUrl: baseUrl,
-      path: '/api/v1/admin/audit-logs?limit=100',
+      path: '/api/v1/admin/audit-logs$qs',
       bearerToken: accessToken,
     );
-    return list.cast<Map<String, dynamic>>().map((m) {
-      return AuditLogEntry(
-        id: m['id'] as String,
-        actorUserId: m['actor_user_id'] as String?,
-        actorDeviceId: m['actor_device_id'] as String?,
-        action: m['action'] as String,
-        targetType: m['target_type'] as String,
-        targetId: m['target_id'] as String?,
-        metadataJson: m['metadata_json'] as String? ?? '{}',
-        createdAt: DateTime.parse(m['created_at'] as String),
+    return list
+        .cast<Map<String, dynamic>>()
+        .map(_parseAuditLogEntry)
+        .toList();
+  }
+
+  Future<AuditLogPage> adminSearchAuditLogs({
+    required String baseUrl,
+    required String accessToken,
+    AuditLogFilter? filter,
+    int limit = 50,
+    int offset = 0,
+  }) async {
+    final qs = _buildAuditQueryString(filter, limit: limit, offset: offset);
+    final json = await _callJsonObject(
+      baseUrl: baseUrl,
+      method: 'GET',
+      path: '/api/v1/admin/audit-logs/search$qs',
+      bearerToken: accessToken,
+    );
+    final rawItems = (json['items'] as List<dynamic>? ?? const [])
+        .cast<Map<String, dynamic>>();
+    final rawSummary =
+        json['summary'] as Map<String, dynamic>? ?? const <String, dynamic>{};
+    return AuditLogPage(
+      items: rawItems.map(_parseAuditLogEntry).toList(),
+      total: (json['total'] as num?)?.toInt() ?? rawItems.length,
+      limit: (json['limit'] as num?)?.toInt() ?? limit,
+      offset: (json['offset'] as num?)?.toInt() ?? offset,
+      hasMore: json['has_more'] as bool? ?? false,
+      summary: AuditLogSummary(
+        total24h: (rawSummary['total_24h'] as num?)?.toInt() ?? 0,
+        critical24h: (rawSummary['critical_24h'] as num?)?.toInt() ?? 0,
+        warning24h: (rawSummary['warning_24h'] as num?)?.toInt() ?? 0,
+        failure24h: (rawSummary['failure_24h'] as num?)?.toInt() ?? 0,
+      ),
+    );
+  }
+
+  Future<String> adminExportAuditLogs({
+    required String baseUrl,
+    required String accessToken,
+    AuditLogFilter? filter,
+    String format = 'csv',
+  }) async {
+    final qs = _buildAuditQueryString(filter, limit: 5000, format: format);
+    final res = await _rustCore.lanHttpRequest(
+      method: 'GET',
+      url: '${_normalizeBaseUrl(baseUrl)}/api/v1/admin/audit-logs/export$qs',
+      bearerToken: accessToken,
+    );
+    if (res.statusCode >= 400) {
+      ClientLogService.instance.warn(
+        'api',
+        'GET /api/v1/admin/audit-logs/export -> HTTP ${res.statusCode}',
       );
-    }).toList();
+      throw HospitalApiException(
+        res.statusCode,
+        'Không thể xuất nhật ký kiểm toán (${res.statusCode})',
+      );
+    }
+    return res.body;
+  }
+
+  Future<AuditChainVerifyResult> adminVerifyAuditChain({
+    required String baseUrl,
+    required String accessToken,
+  }) async {
+    final json = await _callJsonObject(
+      baseUrl: baseUrl,
+      method: 'GET',
+      path: '/api/v1/admin/audit-logs/verify',
+      bearerToken: accessToken,
+    );
+    return AuditChainVerifyResult(
+      valid: json['valid'] as bool? ?? false,
+      checkedCount: (json['checked_count'] as num?)?.toInt() ?? 0,
+      legacyCount: (json['legacy_count'] as num?)?.toInt() ?? 0,
+      firstBrokenSeq: (json['first_broken_seq'] as num?)?.toInt(),
+      firstBrokenId: json['first_broken_id'] as String?,
+      latestSeq: (json['latest_seq'] as num?)?.toInt() ?? 0,
+      latestHash: json['latest_hash'] as String?,
+      message: json['message'] as String? ?? '',
+    );
   }
 
   ConversationType _parseConversationType(String raw) => switch (raw) {

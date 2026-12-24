@@ -6,9 +6,11 @@ use crate::security::{EnvelopeEncryptor, hash_password, sha256_hex, verify_passw
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use shared_protocol::auth::{
-    AccountStatus, AdminUserSummary, AuditLogDto, CreatePositionRequest, DeviceRegistration,
-    POS_ADMIN_IT, Permission, PositionDto, ProvisionUserRequest, ProvisionUserResponse,
-    UpdateAdminUserRequest, UpdatePositionRequest, UserRole, VisibilityScope,
+    AccountStatus, AdminUserSummary, AuditCategory, AuditChainVerifyResponse, AuditLogDto,
+    AuditLogPageResponse, AuditLogSummaryDto, AuditOutcome, AuditSeverity, CreatePositionRequest,
+    DeviceRegistration, POS_ADMIN_IT, Permission, PositionDto, ProvisionUserRequest,
+    ProvisionUserResponse, UpdateAdminUserRequest, UpdatePositionRequest, UserRole,
+    VisibilityScope,
 };
 use shared_protocol::crypto::{EnvelopePayload, normalize_vietnamese};
 use shared_protocol::messaging::{
@@ -1928,13 +1930,284 @@ impl MemoryStore {
         ))
     }
 
-    pub async fn record_audit(&self, entry: AuditLogDto) {
-        self.inner.write().await.audit_logs.push(entry);
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_audit_chained(
+        &self,
+        id: Uuid,
+        created_at: DateTime<Utc>,
+        actor_user_id: Option<Uuid>,
+        actor_device_id: Option<Uuid>,
+        actor_ip: Option<String>,
+        user_agent: Option<String>,
+        request_id: Option<String>,
+        category: AuditCategory,
+        severity: AuditSeverity,
+        outcome: AuditOutcome,
+        action: &str,
+        target_type: &str,
+        target_id: Option<Uuid>,
+        metadata_json: String,
+    ) {
+        let mut db = self.inner.write().await;
+        let (actor_employee_code, actor_full_name) = actor_user_id
+            .and_then(|uid| db.users.get(&uid))
+            .map(|u| (Some(u.employee_code.clone()), Some(u.full_name.clone())))
+            .unwrap_or((None, None));
+        let (seq_no, prev_hash) = db
+            .audit_logs
+            .last()
+            .map(|last| (last.seq_no + 1, last.entry_hash.clone()))
+            .unwrap_or_else(|| (1, crate::modules::audit::GENESIS_HASH.to_string()));
+        let entry_hash = crate::modules::audit::compute_audit_entry_hash(
+            seq_no,
+            &prev_hash,
+            id,
+            created_at,
+            actor_user_id,
+            actor_device_id,
+            actor_ip.as_deref(),
+            action,
+            category,
+            severity,
+            outcome,
+            target_type,
+            target_id,
+            request_id.as_deref(),
+            &metadata_json,
+        );
+        db.audit_logs.push(AuditLogDto {
+            id,
+            seq_no,
+            actor_user_id,
+            actor_employee_code,
+            actor_full_name,
+            actor_device_id,
+            actor_ip,
+            user_agent,
+            request_id,
+            category,
+            severity,
+            outcome,
+            action: action.to_string(),
+            target_type: target_type.to_string(),
+            target_id,
+            metadata_json,
+            prev_hash,
+            entry_hash,
+            created_at,
+        });
     }
 
-    pub async fn list_audit_logs(&self, limit: usize) -> Vec<AuditLogDto> {
+    pub async fn query_audit_logs(
+        &self,
+        filter: &crate::modules::audit::AuditQueryFilter,
+        limit: usize,
+        offset: usize,
+    ) -> AuditLogPageResponse {
         let db = self.inner.read().await;
-        db.audit_logs.iter().rev().take(limit).cloned().collect()
+        let cutoff_24h = Utc::now() - Duration::hours(24);
+        let mut summary = AuditLogSummaryDto::default();
+        for e in &db.audit_logs {
+            if e.created_at >= cutoff_24h {
+                summary.total_24h += 1;
+                if e.severity == AuditSeverity::Critical {
+                    summary.critical_24h += 1;
+                }
+                if e.severity == AuditSeverity::Warning {
+                    summary.warning_24h += 1;
+                }
+                if matches!(e.outcome, AuditOutcome::Failure | AuditOutcome::Denied) {
+                    summary.failure_24h += 1;
+                }
+            }
+        }
+
+        let q_lower = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let action_lower = filter
+            .action
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let target_type_eq = filter
+            .target_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let filtered: Vec<AuditLogDto> = db
+            .audit_logs
+            .iter()
+            .rev()
+            .filter(|e| {
+                if let Some(cat) = filter.category
+                    && e.category != cat
+                {
+                    return false;
+                }
+                if let Some(sev) = filter.severity
+                    && e.severity != sev
+                {
+                    return false;
+                }
+                if let Some(out) = filter.outcome
+                    && e.outcome != out
+                {
+                    return false;
+                }
+                if let Some(uid) = filter.actor_user_id
+                    && e.actor_user_id != Some(uid)
+                {
+                    return false;
+                }
+                if let Some(ref act) = action_lower
+                    && !e.action.to_lowercase().contains(act)
+                {
+                    return false;
+                }
+                if let Some(tt) = target_type_eq
+                    && e.target_type != tt
+                {
+                    return false;
+                }
+                if let Some(from) = filter.from
+                    && e.created_at < from
+                {
+                    return false;
+                }
+                if let Some(to) = filter.to
+                    && e.created_at > to
+                {
+                    return false;
+                }
+                if let Some(ref q) = q_lower {
+                    let hay = format!(
+                        "{} {} {} {} {} {} {}",
+                        e.action,
+                        e.target_type,
+                        e.metadata_json,
+                        e.request_id.as_deref().unwrap_or_default(),
+                        e.actor_ip.as_deref().unwrap_or_default(),
+                        e.actor_employee_code.as_deref().unwrap_or_default(),
+                        e.actor_full_name.as_deref().unwrap_or_default(),
+                    )
+                    .to_lowercase();
+                    if !hay.contains(q) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+
+        let total = filtered.len() as i64;
+        let items: Vec<AuditLogDto> = filtered.into_iter().skip(offset).take(limit).collect();
+        let has_more = (offset as i64 + items.len() as i64) < total;
+
+        AuditLogPageResponse {
+            items,
+            total,
+            limit,
+            offset,
+            has_more,
+            summary,
+        }
+    }
+
+    pub async fn verify_audit_chain(&self) -> AuditChainVerifyResponse {
+        let db = self.inner.read().await;
+        let mut expected_prev = crate::modules::audit::GENESIS_HASH.to_string();
+        let mut checked_count = 0i64;
+        let mut latest_seq = 0i64;
+        let mut latest_hash = None;
+
+        for (expected_seq, e) in (1i64..).zip(db.audit_logs.iter()) {
+            if e.seq_no != expected_seq {
+                return AuditChainVerifyResponse {
+                    valid: false,
+                    checked_count,
+                    legacy_count: 0,
+                    first_broken_seq: Some(e.seq_no),
+                    first_broken_id: Some(e.id),
+                    latest_seq,
+                    latest_hash,
+                    message: format!(
+                        "Phát hiện đứt gãy số thứ tự audit log tại seq #{} (kỳ vọng #{})",
+                        e.seq_no, expected_seq
+                    ),
+                };
+            }
+            if e.prev_hash != expected_prev {
+                return AuditChainVerifyResponse {
+                    valid: false,
+                    checked_count,
+                    legacy_count: 0,
+                    first_broken_seq: Some(e.seq_no),
+                    first_broken_id: Some(e.id),
+                    latest_seq,
+                    latest_hash,
+                    message: format!("Liên kết prev_hash không khớp tại seq #{}", e.seq_no),
+                };
+            }
+            let canonical_meta = crate::modules::audit::canonicalize_metadata_str(&e.metadata_json);
+            let computed = crate::modules::audit::compute_audit_entry_hash(
+                e.seq_no,
+                &e.prev_hash,
+                e.id,
+                e.created_at,
+                e.actor_user_id,
+                e.actor_device_id,
+                e.actor_ip.as_deref(),
+                &e.action,
+                e.category,
+                e.severity,
+                e.outcome,
+                &e.target_type,
+                e.target_id,
+                e.request_id.as_deref(),
+                &canonical_meta,
+            );
+            if computed != e.entry_hash {
+                return AuditChainVerifyResponse {
+                    valid: false,
+                    checked_count,
+                    legacy_count: 0,
+                    first_broken_seq: Some(e.seq_no),
+                    first_broken_id: Some(e.id),
+                    latest_seq,
+                    latest_hash,
+                    message: format!(
+                        "Dữ liệu bị thay đổi hoặc hash không hợp lệ tại seq #{}",
+                        e.seq_no
+                    ),
+                };
+            }
+            expected_prev = e.entry_hash.clone();
+            checked_count += 1;
+            latest_seq = e.seq_no;
+            latest_hash = Some(e.entry_hash.clone());
+        }
+
+        AuditChainVerifyResponse {
+            valid: true,
+            checked_count,
+            legacy_count: 0,
+            first_broken_seq: None,
+            first_broken_id: None,
+            latest_seq,
+            latest_hash,
+            message: if checked_count == 0 {
+                "Chưa có bản ghi audit log nào để kiểm tra.".to_string()
+            } else {
+                format!("Chuỗi băm SHA-256 toàn vẹn ({checked_count} bản ghi).")
+            },
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2156,5 +2429,67 @@ impl MemoryStore {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod audit_chain_tests {
+    use super::*;
+    use crate::modules::audit::now_truncated_millis;
+
+    #[tokio::test]
+    async fn hash_chain_detects_tampered_metadata() {
+        let mem = MemoryStore::new();
+        mem.record_audit_chained(
+            Uuid::now_v7(),
+            now_truncated_millis(),
+            None,
+            None,
+            Some("10.0.2.10".to_string()),
+            Some("test-agent".to_string()),
+            Some("req-1".to_string()),
+            AuditCategory::Auth,
+            AuditSeverity::Info,
+            AuditOutcome::Success,
+            "auth.login",
+            "user",
+            None,
+            r#"{"ok":true}"#.to_string(),
+        )
+        .await;
+        mem.record_audit_chained(
+            Uuid::now_v7(),
+            now_truncated_millis(),
+            None,
+            None,
+            Some("10.0.2.10".to_string()),
+            Some("test-agent".to_string()),
+            Some("req-2".to_string()),
+            AuditCategory::Admin,
+            AuditSeverity::Warning,
+            AuditOutcome::Success,
+            "admin.revoke_sessions",
+            "user",
+            None,
+            r#"{"revoked_devices":1}"#.to_string(),
+        )
+        .await;
+
+        let ok = mem.verify_audit_chain().await;
+        assert!(ok.valid);
+        assert_eq!(ok.checked_count, 2);
+
+        // Tamper with entry #2 metadata
+        let tampered_id = {
+            let mut db = mem.inner.write().await;
+            let e = &mut db.audit_logs[1];
+            e.metadata_json = r#"{"revoked_devices":99}"#.to_string();
+            e.id
+        };
+
+        let broken = mem.verify_audit_chain().await;
+        assert!(!broken.valid);
+        assert_eq!(broken.first_broken_seq, Some(2));
+        assert_eq!(broken.first_broken_id, Some(tampered_id));
     }
 }

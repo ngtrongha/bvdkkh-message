@@ -1,6 +1,7 @@
 use crate::error::AppError;
 use crate::modules::access::{load_all_departments, resolve_user_access};
-use crate::modules::audit::record_audit_event;
+use crate::modules::audit::{record_audit_event, record_security_event};
+use shared_protocol::auth::{AuditOutcome, AuditSeverity};
 use crate::security::{RequireAuth, hash_password, sha256_hex, verify_password};
 use crate::state::AppState;
 use crate::store::DataStore;
@@ -103,11 +104,46 @@ pub async fn login(
         ));
     }
     let rl_key = format!("auth:login:{employee_code}");
-    state.infra.check_auth_rate_limit(&rl_key, 10, 300).await?;
+    if let Err(err) = state.infra.check_auth_rate_limit(&rl_key, 10, 300).await {
+        let _ = record_security_event(
+            &state.store,
+            None,
+            Some(req.device.device_id),
+            "auth.rate_limited",
+            AuditSeverity::Warning,
+            AuditOutcome::Denied,
+            "user",
+            None,
+            serde_json::json!({ "employee_code": employee_code, "endpoint": "login" }),
+        )
+        .await;
+        return Err(err);
+    }
 
     let auth = match &state.store {
         DataStore::Memory(mem) => {
-            let rec = mem.login(&employee_code, &req.password, &req.device).await?;
+            let rec = match mem.login(&employee_code, &req.password, &req.device).await {
+                Ok(rec) => rec,
+                Err(err) => {
+                    let _ = record_security_event(
+                        &state.store,
+                        None,
+                        Some(req.device.device_id),
+                        "auth.login_failed",
+                        AuditSeverity::Warning,
+                        AuditOutcome::Failure,
+                        "user",
+                        None,
+                        serde_json::json!({
+                            "employee_code": employee_code,
+                            "reason": err.to_string(),
+                            "platform": req.device.os_platform,
+                        }),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
             let access_token = state.security.tokens.issue_access_token(
                 rec.user_id,
                 &rec.employee_code,
@@ -134,24 +170,91 @@ pub async fn login(
             .bind(&employee_code)
             .fetch_optional(pool)
             .await
-            .map_err(|e| AppError::Internal(format!("login query failed: {e}")))?
-            .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
+            .map_err(|e| AppError::Internal(format!("login query failed: {e}")))?;
 
+            let Some(row) = row else {
+                let _ = record_security_event(
+                    &state.store,
+                    None,
+                    Some(req.device.device_id),
+                    "auth.login_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    None,
+                    serde_json::json!({
+                        "employee_code": employee_code,
+                        "reason": "unknown_user",
+                        "platform": req.device.os_platform,
+                    }),
+                )
+                .await;
+                return Err(AppError::Unauthorized("Invalid credentials".to_string()));
+            };
+
+            let user_id: Uuid = row.get("id");
             let status: String = row.get("status");
             if status != "active" {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(user_id),
+                    Some(req.device.device_id),
+                    "auth.login_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Denied,
+                    "user",
+                    Some(user_id),
+                    serde_json::json!({
+                        "employee_code": employee_code,
+                        "reason": "account_not_active",
+                        "status": status,
+                    }),
+                )
+                .await;
                 return Err(AppError::Forbidden(
                     "Account is not active. Please contact IT Admin.".to_string(),
                 ));
             }
             let stored_hash: Option<String> = row.get("password_hash");
-            let hash = stored_hash.ok_or_else(|| {
-                AppError::Forbidden("Account requires activation first".to_string())
-            })?;
+            let Some(hash) = stored_hash else {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(user_id),
+                    Some(req.device.device_id),
+                    "auth.login_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Denied,
+                    "user",
+                    Some(user_id),
+                    serde_json::json!({
+                        "employee_code": employee_code,
+                        "reason": "requires_activation",
+                    }),
+                )
+                .await;
+                return Err(AppError::Forbidden(
+                    "Account requires activation first".to_string(),
+                ));
+            };
             if !verify_password(&req.password, &hash)? {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(user_id),
+                    Some(req.device.device_id),
+                    "auth.login_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    Some(user_id),
+                    serde_json::json!({
+                        "employee_code": employee_code,
+                        "reason": "invalid_password",
+                        "platform": req.device.os_platform,
+                    }),
+                )
+                .await;
                 return Err(AppError::Unauthorized("Invalid credentials".to_string()));
             }
-
-            let user_id: Uuid = row.get("id");
             let _full_name: String = row.get("full_name");
             let role = UserRole::from_db_str(&row.get::<String, _>("role"));
             let must_change_password: bool = row.get("must_change_password");
@@ -230,19 +333,51 @@ pub async fn activate(
         ));
     }
     let rl_key = format!("auth:activate:{employee_code}");
-    state.infra.check_auth_rate_limit(&rl_key, 10, 300).await?;
+    if let Err(err) = state.infra.check_auth_rate_limit(&rl_key, 10, 300).await {
+        let _ = record_security_event(
+            &state.store,
+            None,
+            Some(req.device.device_id),
+            "auth.rate_limited",
+            AuditSeverity::Warning,
+            AuditOutcome::Denied,
+            "user",
+            None,
+            serde_json::json!({ "employee_code": employee_code, "endpoint": "activate" }),
+        )
+        .await;
+        return Err(err);
+    }
     let new_password_hash = hash_password(&req.new_password)?;
 
     let auth = match &state.store {
         DataStore::Memory(mem) => {
-            let rec = mem
+            let rec = match mem
                 .activate(
                     &employee_code,
                     &req.activation_code,
                     new_password_hash,
                     &req.device,
                 )
-                .await?;
+                .await
+            {
+                Ok(rec) => rec,
+                Err(err) => {
+                    let _ = record_security_event(
+                        &state.store,
+                        None,
+                        Some(req.device.device_id),
+                        "auth.activate_failed",
+                        AuditSeverity::Warning,
+                        AuditOutcome::Failure,
+                        "user",
+                        None,
+                        serde_json::json!({ "employee_code": employee_code, "reason": err.to_string() }),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
             let access_token = state.security.tokens.issue_access_token(
                 rec.user_id,
                 &rec.employee_code,
@@ -264,8 +399,23 @@ pub async fn activate(
             .bind(&employee_code)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| AppError::Internal(format!("user lookup failed: {e}")))?
-            .ok_or_else(|| AppError::Unauthorized("Invalid activation request".to_string()))?;
+            .map_err(|e| AppError::Internal(format!("user lookup failed: {e}")))?;
+
+            let Some(user_row) = user_row else {
+                let _ = record_security_event(
+                    &state.store,
+                    None,
+                    Some(req.device.device_id),
+                    "auth.activate_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    None,
+                    serde_json::json!({ "employee_code": employee_code, "reason": "unknown_user" }),
+                )
+                .await;
+                return Err(AppError::Unauthorized("Invalid activation request".to_string()));
+            };
 
             let user_id: Uuid = user_row.get("id");
             let _full_name: String = user_row.get("full_name");
@@ -278,14 +428,44 @@ pub async fn activate(
             .bind(&code_hash)
             .fetch_optional(&mut *tx)
             .await
-            .map_err(|e| AppError::Internal(format!("activation lookup failed: {e}")))?
-            .ok_or_else(|| {
-                AppError::Unauthorized("Invalid or expired activation code".to_string())
-            })?;
+            .map_err(|e| AppError::Internal(format!("activation lookup failed: {e}")))?;
+
+            let Some(code_row) = code_row else {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(user_id),
+                    Some(req.device.device_id),
+                    "auth.activate_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    Some(user_id),
+                    serde_json::json!({ "employee_code": employee_code, "reason": "invalid_code" }),
+                )
+                .await;
+                return Err(AppError::Unauthorized(
+                    "Invalid or expired activation code".to_string(),
+                ));
+            };
 
             let used_at: Option<DateTime<Utc>> = code_row.get("used_at");
             let expires_at: DateTime<Utc> = code_row.get("expires_at");
             if used_at.is_some() || expires_at < Utc::now() {
+                let _ = record_security_event(
+                    &state.store,
+                    Some(user_id),
+                    Some(req.device.device_id),
+                    "auth.activate_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user",
+                    Some(user_id),
+                    serde_json::json!({
+                        "employee_code": employee_code,
+                        "reason": if used_at.is_some() { "code_used" } else { "code_expired" }
+                    }),
+                )
+                .await;
                 return Err(AppError::Unauthorized(
                     "Invalid or expired activation code".to_string(),
                 ));
@@ -388,11 +568,13 @@ pub async fn refresh(
             }
             Err((uid, err)) => {
                 if !uid.is_nil() {
-                    let _ = record_audit_event(
+                    let _ = record_security_event(
                         &state.store,
                         Some(uid),
                         Some(req.device_id),
                         "auth.refresh_reuse_detected",
+                        AuditSeverity::Critical,
+                        AuditOutcome::Denied,
                         "user_device",
                         Some(req.device_id),
                         serde_json::json!({}),
@@ -402,6 +584,19 @@ pub async fn refresh(
                         .hub
                         .force_logout_user(uid, "refresh_token_reuse_detected")
                         .await;
+                } else {
+                    let _ = record_security_event(
+                        &state.store,
+                        None,
+                        Some(req.device_id),
+                        "auth.refresh_failed",
+                        AuditSeverity::Warning,
+                        AuditOutcome::Failure,
+                        "user_device",
+                        Some(req.device_id),
+                        serde_json::json!({ "reason": "unknown_device" }),
+                    )
+                    .await;
                 }
                 Err(err)
             }
@@ -423,8 +618,23 @@ pub async fn refresh(
             .bind(&presented_hash)
             .fetch_optional(pool)
             .await
-            .map_err(|e| AppError::Internal(format!("refresh lookup failed: {e}")))?
-            .ok_or_else(|| AppError::Unauthorized("Invalid refresh session".to_string()))?;
+            .map_err(|e| AppError::Internal(format!("refresh lookup failed: {e}")))?;
+
+            let Some(row) = row else {
+                let _ = record_security_event(
+                    &state.store,
+                    None,
+                    Some(req.device_id),
+                    "auth.refresh_failed",
+                    AuditSeverity::Warning,
+                    AuditOutcome::Failure,
+                    "user_device",
+                    Some(req.device_id),
+                    serde_json::json!({ "reason": "unknown_session" }),
+                )
+                .await;
+                return Err(AppError::Unauthorized("Invalid refresh session".to_string()));
+            };
 
             let revoked_at: Option<DateTime<Utc>> = row.get("revoked_at");
             let stored_hash: String = row.get("refresh_token_hash");
@@ -439,11 +649,13 @@ pub async fn refresh(
                 .bind(family_id)
                 .execute(pool)
                 .await;
-                let _ = record_audit_event(
+                let _ = record_security_event(
                     &state.store,
                     Some(user_id),
                     Some(req.device_id),
                     "auth.refresh_reuse_detected",
+                    AuditSeverity::Critical,
+                    AuditOutcome::Denied,
                     "user_device",
                     Some(req.device_id),
                     serde_json::json!({ "family_id": family_id }),
