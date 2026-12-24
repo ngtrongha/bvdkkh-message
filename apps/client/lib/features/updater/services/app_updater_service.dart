@@ -1,0 +1,511 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+
+import '../../../core/config/app_build_info.dart';
+import '../../settings/providers/settings_providers.dart';
+import '../models/app_release_info.dart';
+
+class UpdateVerificationException implements Exception {
+  const UpdateVerificationException(this.message);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+class UpdateHttpException implements Exception {
+  const UpdateHttpException(this.statusCode, this.message);
+
+  final int statusCode;
+  final String message;
+
+  @override
+  String toString() => 'HTTP $statusCode: $message';
+}
+
+typedef UpdateFetchTextFn = Future<({int statusCode, String body})> Function(
+  Uri uri, {
+  Map<String, String>? headers,
+  Duration timeout,
+});
+
+typedef UpdateDownloadFileFn = Future<void> Function(
+  Uri uri,
+  File destination, {
+  void Function(int received, int total)? onProgress,
+  Duration timeout,
+});
+
+typedef UpdateLaunchProcessFn = Future<void> Function(
+  String executable,
+  List<String> arguments,
+);
+
+class AppUpdaterService {
+  AppUpdaterService({
+    UpdateFetchTextFn? fetchText,
+    UpdateDownloadFileFn? downloadToFile,
+    UpdateLaunchProcessFn? launchDetached,
+  }) : _fetchText = fetchText ?? _defaultFetchText,
+       _downloadToFile = downloadToFile ?? _defaultDownloadToFile,
+       _launchDetached = launchDetached ?? _defaultLaunchDetached;
+
+  final UpdateFetchTextFn _fetchText;
+  final UpdateDownloadFileFn _downloadToFile;
+  final UpdateLaunchProcessFn _launchDetached;
+
+  static String _normalizeBaseUrl(String baseUrl) {
+    final trimmed = baseUrl.trim();
+    return trimmed.endsWith('/')
+        ? trimmed.substring(0, trimmed.length - 1)
+        : trimmed;
+  }
+
+  static Future<({int statusCode, String body})> _defaultFetchText(
+    Uri uri, {
+    Map<String, String>? headers,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final request = await client.getUrl(uri).timeout(timeout);
+      request.followRedirects = true;
+      request.headers.set(
+        HttpHeaders.userAgentHeader,
+        'BVDKKH-Message/${AppBuildInfo.version}',
+      );
+      headers?.forEach(request.headers.set);
+      final response = await request.close().timeout(timeout);
+      final body = await response.transform(utf8.decoder).join().timeout(timeout);
+      return (statusCode: response.statusCode, body: body);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<void> _defaultDownloadToFile(
+    Uri uri,
+    File destination, {
+    void Function(int received, int total)? onProgress,
+    Duration timeout = const Duration(seconds: 15),
+  }) async {
+    final client = HttpClient()..connectionTimeout = timeout;
+    try {
+      final request = await client.getUrl(uri).timeout(timeout);
+      request.followRedirects = true;
+      request.headers.set(
+        HttpHeaders.userAgentHeader,
+        'BVDKKH-Message/${AppBuildInfo.version}',
+      );
+      final response = await request.close().timeout(timeout);
+      if (response.statusCode >= 400) {
+        throw UpdateHttpException(
+          response.statusCode,
+          'Không thể tải tệp cập nhật (${response.statusCode}).',
+        );
+      }
+      final total = response.contentLength > 0 ? response.contentLength : 0;
+      var received = 0;
+      final sink = destination.openWrite();
+      try {
+        await for (final chunk in response) {
+          sink.add(chunk);
+          received += chunk.length;
+          onProgress?.call(received, total);
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  static Future<void> _defaultLaunchDetached(
+    String executable,
+    List<String> arguments,
+  ) async {
+    await Process.start(
+      executable,
+      arguments,
+      mode: ProcessStartMode.detached,
+    );
+  }
+
+  Future<AppReleaseInfo?> _checkLan(String lanServerUrl, Duration timeout) async {
+    final normalized = _normalizeBaseUrl(lanServerUrl);
+    if (normalized.isEmpty) return null;
+    final uri = Uri.tryParse('$normalized/api/v1/releases/latest');
+    if (uri == null) return null;
+
+    final res = await _fetchText(
+      uri,
+      headers: const {'Accept': 'application/json'},
+      timeout: timeout,
+    );
+    if (res.statusCode == 404) return null;
+    if (res.statusCode >= 400) {
+      throw UpdateHttpException(
+        res.statusCode,
+        'Máy chủ LAN trả về lỗi ${res.statusCode} khi kiểm tra cập nhật.',
+      );
+    }
+    final decoded = jsonDecode(res.body);
+    if (decoded is! Map<String, dynamic>) return null;
+    return AppReleaseInfo.fromManifestJson(
+      decoded,
+      source: UpdateSource.lan,
+      baseUrl: normalized,
+    );
+  }
+
+  Future<AppReleaseInfo?> _checkGithub(String githubRepo, Duration timeout) async {
+    final repo = githubRepo.trim();
+    if (repo.isEmpty || !repo.contains('/')) return null;
+
+    final apiUri = Uri.parse('https://api.github.com/repos/$repo/releases/latest');
+    final res = await _fetchText(
+      apiUri,
+      headers: const {'Accept': 'application/vnd.github+json'},
+      timeout: timeout,
+    );
+    if (res.statusCode == 404) return null;
+    if (res.statusCode >= 400) {
+      throw UpdateHttpException(
+        res.statusCode,
+        'GitHub Releases trả về lỗi ${res.statusCode}.',
+      );
+    }
+
+    final decoded = jsonDecode(res.body);
+    if (decoded is! Map<String, dynamic>) return null;
+
+    final assets = decoded['assets'] as List<dynamic>? ?? const <dynamic>[];
+    String? latestJsonUrl;
+    String? shaSumsUrl;
+    for (final asset in assets) {
+      if (asset is! Map<String, dynamic>) continue;
+      final name = ((asset['name'] as String?) ?? '').trim().toLowerCase();
+      final url = ((asset['browser_download_url'] as String?) ?? '').trim();
+      if (url.isEmpty) continue;
+      if (name == 'latest.json') {
+        latestJsonUrl = url;
+      } else if (name == 'sha256sums.txt') {
+        shaSumsUrl = url;
+      }
+    }
+
+    if (latestJsonUrl != null) {
+      final manifestRes = await _fetchText(
+        Uri.parse(latestJsonUrl),
+        headers: const {'Accept': 'application/json'},
+        timeout: timeout,
+      );
+      if (manifestRes.statusCode < 400) {
+        final manifestJson = jsonDecode(manifestRes.body);
+        if (manifestJson is Map<String, dynamic>) {
+          final parsed = AppReleaseInfo.fromManifestJson(
+            manifestJson,
+            source: UpdateSource.github,
+          );
+          if (parsed != null && parsed.hasAnyArtifact) {
+            return parsed;
+          }
+        }
+      }
+    }
+
+    var shaMap = const <String, String>{};
+    if (shaSumsUrl != null) {
+      try {
+        final shaRes = await _fetchText(
+          Uri.parse(shaSumsUrl),
+          timeout: timeout,
+        );
+        if (shaRes.statusCode < 400) {
+          shaMap = AppReleaseInfo.parseSha256Sums(shaRes.body);
+        }
+      } catch (_) {}
+    }
+
+    return AppReleaseInfo.fromGithubReleaseJson(
+      decoded,
+      sha256ByFilename: shaMap,
+    );
+  }
+
+  /// Checks the configured update source(s) and returns the release info ONLY
+  /// when it is strictly newer than [currentVersion]+[currentBuildNumber].
+  Future<AppReleaseInfo?> checkForUpdate({
+    required UpdateSource source,
+    required String lanServerUrl,
+    required String githubRepo,
+    required String currentVersion,
+    required int currentBuildNumber,
+  }) async {
+    AppReleaseInfo? candidate;
+    Object? lastError;
+
+    switch (source) {
+      case UpdateSource.lan:
+        candidate = await _checkLan(lanServerUrl, const Duration(seconds: 10));
+      case UpdateSource.github:
+        if (githubRepo.trim().isEmpty) {
+          throw const UpdateVerificationException(
+            'Chưa cấu hình kho GitHub Releases (dạng owner/repo).',
+          );
+        }
+        candidate = await _checkGithub(githubRepo, const Duration(seconds: 15));
+      case UpdateSource.auto:
+        try {
+          candidate = await _checkLan(lanServerUrl, const Duration(seconds: 5));
+        } catch (err) {
+          lastError = err;
+        }
+        if (candidate == null && githubRepo.trim().isNotEmpty) {
+          try {
+            candidate = await _checkGithub(
+              githubRepo,
+              const Duration(seconds: 15),
+            );
+          } catch (err) {
+            lastError ??= err;
+          }
+        }
+        if (candidate == null && lastError != null) {
+          throw lastError;
+        }
+    }
+
+    if (candidate == null || !candidate.hasAnyArtifact) {
+      return null;
+    }
+
+    final currentSemver = AppVersion.tryParse(
+      currentVersion,
+      fallbackBuild: currentBuildNumber,
+    );
+    final remoteSemver = AppVersion.tryParse(
+      candidate.version,
+      fallbackBuild: candidate.buildNumber,
+    );
+
+    if (currentSemver == null || remoteSemver == null) {
+      return null;
+    }
+
+    return remoteSemver.isNewerThan(currentSemver) ? candidate : null;
+  }
+
+  WindowsInstallMode detectInstallMode({String? executablePath}) {
+    final exePath = executablePath ?? Platform.resolvedExecutable;
+    final dir = p.dirname(exePath);
+    if (File(p.join(dir, 'unins000.exe')).existsSync()) {
+      return WindowsInstallMode.innoSetup;
+    }
+    if (File(p.join(dir, 'msi_installed.flag')).existsSync()) {
+      return WindowsInstallMode.msi;
+    }
+    return WindowsInstallMode.portableZip;
+  }
+
+  ReleaseArtifact? selectArtifact(
+    AppReleaseInfo release,
+    WindowsInstallMode mode,
+  ) {
+    return switch (mode) {
+      WindowsInstallMode.innoSetup => release.exe ?? release.zip ?? release.msi,
+      WindowsInstallMode.msi => release.msi ?? release.exe ?? release.zip,
+      WindowsInstallMode.portableZip => release.zip ?? release.exe ?? release.msi,
+    };
+  }
+
+  static Future<String> computeFileSha256(File file) async {
+    final digest = await sha256.bind(file.openRead()).first;
+    return digest.toString().toLowerCase();
+  }
+
+  Future<({File file, String sha256})> downloadAndVerify({
+    required ReleaseArtifact artifact,
+    required Directory targetDir,
+    void Function(int received, int total)? onProgress,
+  }) async {
+    await targetDir.create(recursive: true);
+    final safeName = p.basename(artifact.filename);
+    final finalFile = File(p.join(targetDir.path, safeName));
+    final expectedHash = artifact.sha256.trim().toLowerCase();
+
+    if (expectedHash.isNotEmpty && await finalFile.exists()) {
+      final cachedHash = await computeFileSha256(finalFile);
+      if (cachedHash == expectedHash) {
+        final size = await finalFile.length();
+        onProgress?.call(size, size);
+        return (file: finalFile, sha256: cachedHash);
+      }
+      await finalFile.delete();
+    }
+
+    final partFile = File(p.join(targetDir.path, '$safeName.part'));
+    if (await partFile.exists()) {
+      await partFile.delete();
+    }
+
+    await _downloadToFile(
+      Uri.parse(artifact.url),
+      partFile,
+      onProgress: onProgress,
+      timeout: const Duration(seconds: 20),
+    );
+
+    final actualHash = await computeFileSha256(partFile);
+    if (expectedHash.isNotEmpty && actualHash != expectedHash) {
+      if (await partFile.exists()) {
+        await partFile.delete();
+      }
+      throw UpdateVerificationException(
+        'Mã kiểm tra SHA-256 không khớp cho tệp $safeName (kỳ vọng ${expectedHash.substring(0, 8)}..., thực tế ${actualHash.substring(0, 8)}...).',
+      );
+    }
+
+    if (await finalFile.exists()) {
+      await finalFile.delete();
+    }
+    final savedFile = await partFile.rename(finalFile.path);
+    return (file: savedFile, sha256: actualHash);
+  }
+
+  static String buildPortableUpdaterScript({
+    required int parentPid,
+    required String zipPath,
+    required String installDir,
+    required String executablePath,
+  }) {
+    String psQuote(String s) => s.replaceAll("'", "''");
+    return '''
+\$ErrorActionPreference = 'Stop'
+\$ParentPid = $parentPid
+\$ZipPath = '${psQuote(zipPath)}'
+\$InstallDir = '${psQuote(installDir)}'
+\$ExePath = '${psQuote(executablePath)}'
+\$TempExtract = Join-Path ([System.IO.Path]::GetTempPath()) ('bvdkkh_update_' + [System.Guid]::NewGuid().ToString('N'))
+
+try {
+  for (\$i = 0; \$i -lt 60; \$i++) {
+    if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  if (Test-Path \$TempExtract) { Remove-Item -Recurse -Force \$TempExtract }
+  Expand-Archive -Path \$ZipPath -DestinationPath \$TempExtract -Force
+
+  Get-ChildItem -Path \$TempExtract -Force | Where-Object { \$_.Name -ne 'app_data' } | ForEach-Object {
+    Copy-Item -Path \$_.FullName -Destination \$InstallDir -Recurse -Force
+  }
+
+  Start-Process -FilePath \$ExePath
+} finally {
+  if (Test-Path \$TempExtract) { Remove-Item -Recurse -Force \$TempExtract -ErrorAction SilentlyContinue }
+  Remove-Item -Path \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+}
+''';
+  }
+
+  static String buildMsiUpdaterScript({
+    required int parentPid,
+    required String msiPath,
+    required String executablePath,
+  }) {
+    String psQuote(String s) => s.replaceAll("'", "''");
+    return '''
+\$ErrorActionPreference = 'Stop'
+\$ParentPid = $parentPid
+\$MsiPath = '${psQuote(msiPath)}'
+\$ExePath = '${psQuote(executablePath)}'
+
+try {
+  for (\$i = 0; \$i -lt 60; \$i++) {
+    if (-not (Get-Process -Id \$ParentPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 500
+  }
+  \$proc = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', ('"' + \$MsiPath + '"'), '/passive', '/norestart') -Wait -PassThru
+  if (\$proc.ExitCode -eq 0 -and (Test-Path \$ExePath)) {
+    Start-Process -FilePath \$ExePath
+  }
+} finally {
+  Remove-Item -Path \$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+}
+''';
+  }
+
+  Future<void> applyUpdateAndRestart({
+    required File downloadedFile,
+    required WindowsInstallMode installMode,
+    required Future<void> Function() requestAppQuit,
+    String? executablePath,
+  }) async {
+    if (!await downloadedFile.exists()) {
+      throw const UpdateVerificationException(
+        'Không tìm thấy tệp cập nhật đã tải xuống.',
+      );
+    }
+
+    final exePath = executablePath ?? Platform.resolvedExecutable;
+    final installDir = p.dirname(exePath);
+    final ext = p.extension(downloadedFile.path).toLowerCase();
+
+    if (ext == '.exe' || installMode == WindowsInstallMode.innoSetup && ext == '.exe') {
+      await _launchDetached(
+        downloadedFile.path,
+        const [
+          '/VERYSILENT',
+          '/SUPPRESSMSGBOXES',
+          '/NORESTART',
+          '/CLOSEAPPLICATIONS',
+          '/RESTARTAPPLICATIONS',
+        ],
+      );
+    } else if (ext == '.msi') {
+      final script = buildMsiUpdaterScript(
+        parentPid: pid,
+        msiPath: downloadedFile.path,
+        executablePath: exePath,
+      );
+      final scriptFile = File(
+        p.join(
+          Directory.systemTemp.path,
+          'bvdkkh_apply_msi_${DateTime.now().millisecondsSinceEpoch}.ps1',
+        ),
+      );
+      await scriptFile.writeAsBytes(<int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)], flush: true);
+      await _launchDetached(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
+      );
+    } else {
+      final script = buildPortableUpdaterScript(
+        parentPid: pid,
+        zipPath: downloadedFile.path,
+        installDir: installDir,
+        executablePath: exePath,
+      );
+      final scriptFile = File(
+        p.join(
+          Directory.systemTemp.path,
+          'bvdkkh_apply_zip_${DateTime.now().millisecondsSinceEpoch}.ps1',
+        ),
+      );
+      await scriptFile.writeAsBytes(<int>[0xEF, 0xBB, 0xBF, ...utf8.encode(script)], flush: true);
+      await _launchDetached(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptFile.path],
+      );
+    }
+
+    await requestAppQuit();
+  }
+}

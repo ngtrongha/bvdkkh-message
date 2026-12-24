@@ -1,0 +1,39 @@
+# Multi-stage build for BVDKKH Hospital Chat Server (Linux Docker)
+FROM rust:1-bookworm AS builder
+
+WORKDIR /src
+
+# Copy workspace manifests first for layer caching
+COPY Cargo.toml Cargo.lock* ./
+COPY crates/shared_protocol/Cargo.toml crates/shared_protocol/Cargo.toml
+COPY crates/client_core/Cargo.toml crates/client_core/Cargo.toml
+COPY services/server/Cargo.toml services/server/Cargo.toml
+
+# Copy source code
+COPY crates crates
+COPY services services
+
+RUN cargo build --release --package hospital-chat-server
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --uid 10001 appuser
+
+WORKDIR /app
+COPY --from=builder /src/target/release/hospital-chat-server /app/hospital-chat-server
+COPY --from=builder /src/services/server/migrations /app/migrations
+
+RUN chown -R appuser:appuser /app
+USER appuser
+
+EXPOSE 8080
+ENV BIND_ADDR=0.0.0.0:8080
+ENV APP_ENV=production
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/api/v1/health || exit 1
+
+ENTRYPOINT ["/app/hospital-chat-server"]

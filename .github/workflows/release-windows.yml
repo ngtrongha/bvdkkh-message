@@ -1,0 +1,153 @@
+name: Release Windows (EXE, MSI, ZIP)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Phiên bản phát hành (vd: 0.2.0). Để trống để lấy từ pubspec.yaml."
+        required: false
+        type: string
+      prerelease:
+        description: "Đánh dấu bản thử nghiệm (pre-release)"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Lưu bản nháp (draft)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $version = ""
+          if ("${{ github.event_name }}" -eq "push" -and "${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart('v', 'V')
+          } elseif (-not [string]::IsNullOrWhiteSpace("${{ github.event.inputs.version }}")) {
+            $version = "${{ github.event.inputs.version }}".TrimStart('v', 'V')
+          } else {
+            $pubspec = Get-Content "apps/client/pubspec.yaml" -Raw
+            if ($pubspec -match '(?m)^version:\s*([^\s+]+)') {
+              $version = $Matches[1].Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Unable to resolve release version."
+          }
+
+          $buildNumber = "${{ github.run_number }}"
+          $tag = "v$version"
+
+          # Sync version into apps/client/pubspec.yaml so Windows PE metadata matches
+          $pubspecPath = "apps/client/pubspec.yaml"
+          $pubspecContent = Get-Content $pubspecPath -Raw
+          $updated = [regex]::Replace($pubspecContent, '(?m)^version:\s*.*$', "version: $version+$buildNumber")
+          Set-Content -Path $pubspecPath -Value $updated -NoNewline
+
+          # Generate concise release notes from git history
+          $prevTag = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          if ($prevTag) {
+            $logLines = git log "$prevTag..HEAD" --pretty=format:"- %s (%h)" --no-merges
+          } else {
+            $logLines = git log -n 20 --pretty=format:"- %s (%h)" --no-merges
+          }
+          $notes = if ($logLines) { ($logLines -join "`n") } else { "Bản phát hành BVDKKH-Message $tag cho Windows x64." }
+          $notesPath = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          Set-Content -Path $notesPath -Value $notes -Encoding utf8NoBOM
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "build_number=$buildNumber" >> $env:GITHUB_OUTPUT
+          "notes_path=$notesPath" >> $env:GITHUB_OUTPUT
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Flutter stable
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install WiX v5 and ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
+
+      - name: Run Rust tests & build release client_core.dll
+        run: |
+          cargo test --workspace
+          cargo build --release -p client_core
+
+      - name: Flutter pub get, test & build Windows release
+        working-directory: apps/client
+        shell: pwsh
+        run: |
+          flutter pub get
+          flutter test
+          flutter build windows --release `
+            --build-name="${{ steps.meta.outputs.version }}" `
+            --build-number="${{ steps.meta.outputs.build_number }}" `
+            --dart-define="APP_VERSION=${{ steps.meta.outputs.version }}" `
+            --dart-define="APP_BUILD_NUMBER=${{ steps.meta.outputs.build_number }}" `
+            --dart-define="GITHUB_REPO=${{ github.repository }}"
+
+      - name: Package EXE, MSI, ZIP, latest.json & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $notes = Get-Content "${{ steps.meta.outputs.notes_path }}" -Raw
+          & ".\packaging\windows\package-release.ps1" `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -BuildNumber ([int]"${{ steps.meta.outputs.build_number }}") `
+            -SourceDir "apps\client\build\windows\x64\runner\Release" `
+            -OutputDir "dist" `
+            -GithubRepo "${{ github.repository }}" `
+            -ReleaseNotes $notes
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bvdkkh-message-windows-${{ steps.meta.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: BVDKKH-Message ${{ steps.meta.outputs.tag }}
+          body_path: ${{ steps.meta.outputs.notes_path }}
+          draft: ${{ github.event.inputs.draft || false }}
+          prerelease: ${{ github.event.inputs.prerelease || false }}
+          files: |
+            dist/*.exe
+            dist/*.msi
+            dist/*.zip
+            dist/latest.json
+            dist/SHA256SUMS.txt

@@ -1,0 +1,141 @@
+pub mod config;
+pub mod error;
+pub mod infra;
+pub mod modules;
+pub mod realtime;
+pub mod security;
+pub mod state;
+pub mod store;
+
+use crate::modules::{admin, auth, call, chat, health, media, org, releases, users};
+use crate::state::AppState;
+use axum::{
+    Router,
+    http::{HeaderValue, header},
+    routing::{delete, get, post, put},
+};
+use tower_http::{
+    limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLayer, trace::TraceLayer,
+};
+
+pub fn build_router(state: AppState) -> Router {
+    let max_body = state.config.max_body_bytes;
+
+    Router::new()
+        .route("/api/v1/health", get(health::health_check))
+        // Client release manifest & offline LAN auto-update downloads
+        .route("/api/v1/releases/latest", get(releases::get_latest_release))
+        .route(
+            "/api/v1/releases/download/{filename}",
+            get(releases::download_release_file),
+        )
+        // Authentication (Admin-provisioned accounts only)
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/activate", post(auth::activate))
+        .route("/api/v1/auth/refresh", post(auth::refresh))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/me", get(auth::me))
+        // Self-service presence, profile, password & avatar settings
+        .route("/api/v1/users/me/presence", put(users::update_my_presence))
+        .route("/api/v1/users/me/profile", put(users::update_my_profile))
+        .route("/api/v1/users/me/password", put(users::change_my_password))
+        .route(
+            "/api/v1/users/me/avatar",
+            put(users::upload_my_avatar).delete(users::delete_my_avatar),
+        )
+        .route("/api/v1/users/{id}/avatar", get(users::get_user_avatar))
+        // Admin provisioning, dynamic RBAC positions, org unit CRUD & audit logs
+        .route(
+            "/api/v1/admin/users",
+            get(admin::list_users).post(admin::provision_user),
+        )
+        .route("/api/v1/admin/users/{id}", put(admin::update_user))
+        .route(
+            "/api/v1/admin/users/{id}/avatar",
+            put(users::admin_upload_user_avatar).delete(users::admin_delete_user_avatar),
+        )
+        .route(
+            "/api/v1/admin/users/import",
+            post(admin::bulk_provision_users),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/reset-activation",
+            post(admin::reset_activation_code),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/status",
+            post(admin::update_user_status),
+        )
+        .route(
+            "/api/v1/admin/users/{id}/revoke-sessions",
+            post(admin::revoke_user_sessions),
+        )
+        .route(
+            "/api/v1/admin/departments",
+            get(admin::list_admin_departments).post(admin::create_department),
+        )
+        .route(
+            "/api/v1/admin/departments/{id}",
+            put(admin::update_department).delete(admin::delete_department),
+        )
+        .route(
+            "/api/v1/admin/positions",
+            get(admin::list_positions).post(admin::create_position),
+        )
+        .route(
+            "/api/v1/admin/positions/{id}",
+            put(admin::update_position).delete(admin::delete_position),
+        )
+        .route("/api/v1/admin/audit-logs", get(admin::list_audit_logs))
+        // Organization directory
+        .route("/api/v1/org/departments", get(org::list_departments))
+        .route("/api/v1/org/staff", get(org::list_staff))
+        // Messaging, Vietnamese search, recall, reactions & WebSocket gateway
+        .route(
+            "/api/v1/conversations",
+            get(chat::list_conversations).post(chat::create_conversation),
+        )
+        .route(
+            "/api/v1/conversations/{id}/members",
+            get(chat::list_members).post(chat::add_members),
+        )
+        .route(
+            "/api/v1/conversations/{id}/members/{user_id}",
+            delete(chat::remove_member),
+        )
+        .route(
+            "/api/v1/conversations/{id}/messages",
+            get(chat::get_messages).post(chat::send_message_http),
+        )
+        .route(
+            "/api/v1/conversations/{id}/messages/{msg_id}/recall",
+            post(chat::recall_message),
+        )
+        .route(
+            "/api/v1/conversations/{id}/messages/{msg_id}/reactions",
+            post(chat::toggle_reaction),
+        )
+        .route("/api/v1/messages/search", get(chat::search_messages))
+        .route("/api/v1/ws", get(chat::ws_handler))
+        // Media safety init, upload/download (MinIO + ClamAV) & LiveKit/coturn calls
+        .route("/api/v1/media/init", post(media::init_media_upload))
+        .route("/api/v1/media/{id}/upload", put(media::upload_media_content))
+        .route(
+            "/api/v1/media/{id}/download",
+            get(media::download_media_content),
+        )
+        .route("/api/v1/calls/token", post(call::request_call_token))
+        .route("/api/v1/calls/history", get(call::list_call_history))
+        .route("/api/v1/calls/livekit-webhook", post(call::livekit_webhook))
+        .layer(RequestBodyLimitLayer::new(max_body))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}

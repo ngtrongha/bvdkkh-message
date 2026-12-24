@@ -1,0 +1,19 @@
+# Windows Docker Desktop host override for multi-machine LAN testing (10.0.2.251).
+# Keeps deploy/docker-compose.yml pure for Linux production.
+services:
+  server:
+    ports:
+      - "0.0.0.0:8080:8080"
+
+  livekit:
+    ports:
+      - "0.0.0.0:7880:7880"
+
+  coturn:
+    network_mode: !reset null
+    networks:
+      - hospital_internal
+    ports:
+      - "3478:3478/tcp"
+      - "3478:3478/udp"
+      - "49152-49200:49152-49200/udp"

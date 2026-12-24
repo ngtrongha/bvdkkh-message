@@ -1,0 +1,20 @@
+# LiveKit Self-Hosted SFU for Air-Gapped Hospital LAN
+# Do NOT enable external IP discovery in an air-gapped network.
+port: 7880
+
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50200
+  use_external_ip: false
+  # Set node_ip to your hospital server's static LAN IP before deploying
+  node_ip: 10.0.2.251
+
+turn:
+  enabled: true
+  domain: chat.bvdkkh.local
+  udp_port: 3478
+
+logging:
+  level: info
+  json: true

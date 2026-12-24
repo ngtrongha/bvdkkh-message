@@ -1,0 +1,53 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+
+# Flutter / Dart
+apps/client/.dart_tool/
+apps/client/.flutter-plugins
+apps/client/.flutter-plugins-dependencies
+apps/client/.packages
+apps/client/build/
+apps/client/.metadata
+apps/client/windows/flutter/ephemeral/
+apps/client/ios/Pods/
+apps/client/android/.gradle/
+apps/client/android/local.properties
+*.iml
+
+# Secrets & Environment
+.env
+deploy/.env
+*.key
+*.pem
+*.crt
+*.srl
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Local Databases & Caches
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.hive
+*.hivec
+*.lock
+
+# Keep dependency lockfiles
+!Cargo.lock
+!apps/client/pubspec.lock
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Release packaging outputs & offline LAN drop folder
+/dist/
+deploy/releases/

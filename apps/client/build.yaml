@@ -1,0 +1,23 @@
+targets:
+  $default:
+    builders:
+      drift_dev:
+        generate_for:
+          - lib/data/local/db/**.dart
+      freezed:
+        generate_for:
+          - lib/domain/**.dart
+          - lib/features/**/state/**.dart
+      json_serializable:
+        generate_for:
+          - lib/domain/**.dart
+      riverpod_generator:
+        generate_for:
+          - lib/core/**.dart
+          - lib/features/**/providers/**.dart
+      hive_ce_generator:hive_type_adapter_generator:
+        generate_for:
+          - lib/data/local/preferences/**.dart
+      hive_ce_generator:hive_adapters_generator:
+        generate_for:
+          - lib/data/local/preferences/**.dart

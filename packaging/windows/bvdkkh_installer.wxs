@@ -1,0 +1,75 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="BVDKKH-Message"
+      Manufacturer="BVDKKH - Khanh Hoa General Hospital"
+      Version="$(var.AppVersion)"
+      UpgradeCode="D3A14F62-9B8E-4E75-9D1C-5E4A7C2B10F9"
+      Scope="perMachine">
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of BVDKKH-Message is already installed."
+        AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="BVDKKH-Message" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="BVDKKH-Message" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <ComponentGroup Id="ProductFiles" Directory="INSTALLFOLDER">
+      <Files Include="$(var.SourceDir)\**" />
+      <Component Id="MsiMarkerComponent" Guid="F1E2D3C4-B5A6-4789-8012-3456789ABCDE">
+        <File Id="MsiInstalledFlag" Source="$(var.MarkerFile)" Name="msi_installed.flag" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ProductShortcuts">
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="A9B8C7D6-E5F4-4321-9876-543210FEDCBA">
+        <Shortcut
+            Id="StartMenuAppShortcut"
+            Name="BVDKKH-Message"
+            Description="BVDKKH-Message Internal Hospital Messenger"
+            Target="[INSTALLFOLDER]BVDKKH-Message.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="AppIcon.ico" />
+        <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\BVDKKH\BVDKKH-Message"
+            Name="StartMenuShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="B7C6D5E4-F3A2-4190-8765-432109ABCDEF">
+        <Shortcut
+            Id="DesktopAppShortcut"
+            Name="BVDKKH-Message"
+            Description="BVDKKH-Message Internal Hospital Messenger"
+            Target="[INSTALLFOLDER]BVDKKH-Message.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="AppIcon.ico" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\BVDKKH\BVDKKH-Message"
+            Name="DesktopShortcut"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="BVDKKH-Message" Level="1">
+      <ComponentGroupRef Id="ProductFiles" />
+      <ComponentGroupRef Id="ProductShortcuts" />
+    </Feature>
+  </Package>
+</Wix>
