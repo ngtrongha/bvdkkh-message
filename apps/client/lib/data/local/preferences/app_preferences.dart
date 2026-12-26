@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hive_ce/hive.dart';
 
@@ -14,10 +15,11 @@ import '../../../domain/models/staff_user.dart';
 /// Fast synchronous key-value store backed by `hive_ce` for UI preferences and drafts.
 /// Sensitive database keys and auth tokens are kept in OS secure storage instead.
 class AppPreferences {
-  AppPreferences(this._box);
+  AppPreferences(this._box, {this.isEncrypted = true});
 
   static const String _boxName = 'bvdkkh_prefs';
   static const String _hiveKeySlot = 'bvdkkh_hive_cipher_key';
+  static const String _sqliteKeySlot = 'bvdkkh_sqlite_cipher_key';
   static const String _lanServerUrlKey = 'lan_server_url';
   static const String _deviceIdKey = 'device_id';
   static const String _draftPrefix = 'draft_';
@@ -90,6 +92,27 @@ class AppPreferences {
   };
 
   final Box<dynamic> _box;
+  final bool isEncrypted;
+  String _ephemeralAccessToken = '';
+  String _ephemeralRefreshToken = '';
+  Uint8List? _cachedPinnedCaPem;
+
+  Future<Uint8List?> loadPinnedCaPem() async {
+    if (_cachedPinnedCaPem != null) return _cachedPinnedCaPem;
+    try {
+      final caFile = await AppStoragePaths.pinnedCaFile();
+      if (await caFile.exists()) {
+        final bytes = await caFile.readAsBytes();
+        if (bytes.isNotEmpty) {
+          _cachedPinnedCaPem = bytes;
+          return bytes;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Uint8List? get cachedPinnedCaPem => _cachedPinnedCaPem;
 
   static Future<AppPreferences> open({
     FlutterSecureStorage? secureStorage,
@@ -114,7 +137,10 @@ class AppPreferences {
             _boxName,
             encryptionCipher: cipher,
           );
-          return AppPreferences(box);
+          await box.delete(_savedPasswordKey);
+          final prefs = AppPreferences(box, isEncrypted: true);
+          await prefs.loadPinnedCaPem();
+          return prefs;
         } catch (_) {
           // Box may have been encrypted with an older key (e.g. after app rename).
           // Delete the stale/corrupted box and recreate cleanly with the current key.
@@ -125,24 +151,54 @@ class AppPreferences {
             _boxName,
             encryptionCipher: cipher,
           );
-          return AppPreferences(box);
+          final prefs = AppPreferences(box, isEncrypted: true);
+          await prefs.loadPinnedCaPem();
+          return prefs;
         }
       } catch (_) {
-        // Fall through to unencrypted local fallback on restricted environments.
+        // Fall through to unencrypted local fallback (tokens will stay in RAM only).
       }
     }
 
     try {
       final box = await Hive.openBox<dynamic>(_boxName);
-      return AppPreferences(box);
+      await box.delete(_savedPasswordKey);
+      await box.delete(_savedAccessTokenKey);
+      await box.delete(_savedRefreshTokenKey);
+      final prefs = AppPreferences(box, isEncrypted: false);
+      await prefs.loadPinnedCaPem();
+      return prefs;
     } catch (_) {
       try {
         await Hive.deleteBoxFromDisk(_boxName);
         final box = await Hive.openBox<dynamic>(_boxName);
-        return AppPreferences(box);
+        final prefs = AppPreferences(box, isEncrypted: false);
+        await prefs.loadPinnedCaPem();
+        return prefs;
       } catch (_) {
         return MemoryAppPreferences();
       }
+    }
+  }
+
+  /// Reads or creates the 32-byte SQLite encryption key in OS secure storage.
+  static Future<String?> loadOrCreateDatabaseKey({
+    FlutterSecureStorage? secureStorage,
+  }) async {
+    final storage = secureStorage ?? const FlutterSecureStorage();
+    try {
+      final existing = await storage.read(key: _sqliteKeySlot);
+      if (existing != null && existing.isNotEmpty) {
+        return existing;
+      }
+      final generated = Hive.generateSecureKey();
+      final hex = generated
+          .map((b) => b.toRadixString(16).padLeft(2, '0'))
+          .join();
+      await storage.write(key: _sqliteKeySlot, value: hex);
+      return hex;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -163,7 +219,7 @@ class AppPreferences {
 
   // Network & Device
   String get lanServerUrl =>
-      _box.get(_lanServerUrlKey, defaultValue: 'http://10.0.2.251:8080')
+      _box.get(_lanServerUrlKey, defaultValue: 'https://chat.bvdkkh.local')
           as String;
 
   Future<void> setLanServerUrl(String url) =>
@@ -209,7 +265,7 @@ class AppPreferences {
       _box.put(_autoCheckUpdatesKey, value);
 
   String get updateSourceName =>
-      _box.get(_updateSourceKey, defaultValue: 'auto') as String;
+      _box.get(_updateSourceKey, defaultValue: 'lan') as String;
 
   Future<void> setUpdateSourceName(String source) =>
       _box.put(_updateSourceKey, source);
@@ -347,8 +403,33 @@ class AppPreferences {
   String get quickLockPin =>
       _box.get(_quickLockPinKey, defaultValue: '') as String;
 
-  Future<void> setQuickLockPin(String pin) =>
-      _box.put(_quickLockPinKey, pin.trim());
+  String _hashPin(String rawPin) {
+    final salt = getOrCreateDeviceId();
+    final digest = sha256.convert(utf8.encode('$salt:${rawPin.trim()}'));
+    return 'sha256:$digest';
+  }
+
+  Future<void> setQuickLockPin(String pin) {
+    final trimmed = pin.trim();
+    if (trimmed.isEmpty) return _box.put(_quickLockPinKey, '');
+    final stored = trimmed.startsWith('sha256:') ? trimmed : _hashPin(trimmed);
+    return _box.put(_quickLockPinKey, stored);
+  }
+
+  bool verifyQuickLockPin(String input) {
+    final stored = quickLockPin;
+    if (stored.isEmpty) return true;
+    final trimmed = input.trim();
+    if (stored.startsWith('sha256:')) {
+      return _hashPin(trimmed) == stored;
+    }
+    // Legacy plaintext PIN: match once and upgrade in place to hashed form.
+    if (trimmed == stored) {
+      setQuickLockPin(trimmed);
+      return true;
+    }
+    return false;
+  }
 
   bool get wipeLocalDataOnShiftLogout =>
       _box.get(_wipeOnShiftLogoutKey, defaultValue: true) as bool;
@@ -377,8 +458,8 @@ class AppPreferences {
   String get savedEmployeeCode =>
       _box.get(_savedEmployeeCodeKey, defaultValue: '') as String;
 
-  String get savedPassword =>
-      _box.get(_savedPasswordKey, defaultValue: '') as String;
+  /// Passwords are never persisted to disk; kept only as an empty compatibility getter.
+  String get savedPassword => '';
 
   bool get hasSavedCredentials =>
       rememberCredentials && savedEmployeeCode.isNotEmpty;
@@ -389,7 +470,7 @@ class AppPreferences {
   }) async {
     await _box.put(_rememberCredentialsKey, true);
     await _box.put(_savedEmployeeCodeKey, employeeCode.trim().toUpperCase());
-    await _box.put(_savedPasswordKey, password);
+    await _box.delete(_savedPasswordKey);
   }
 
   Future<void> clearSavedCredentials() async {
@@ -398,11 +479,13 @@ class AppPreferences {
     await _box.delete(_savedPasswordKey);
   }
 
-  String get savedAccessToken =>
-      _box.get(_savedAccessTokenKey, defaultValue: '') as String;
+  String get savedAccessToken => isEncrypted
+      ? _box.get(_savedAccessTokenKey, defaultValue: '') as String
+      : _ephemeralAccessToken;
 
-  String get savedRefreshToken =>
-      _box.get(_savedRefreshTokenKey, defaultValue: '') as String;
+  String get savedRefreshToken => isEncrypted
+      ? _box.get(_savedRefreshTokenKey, defaultValue: '') as String
+      : _ephemeralRefreshToken;
 
   bool get savedSessionIsLive =>
       _box.get(_savedSessionIsLiveKey, defaultValue: false) as bool;
@@ -420,8 +503,15 @@ class AppPreferences {
   }) async {
     await _box.put(_savedSessionUserJsonKey, jsonEncode(user.toJson()));
     await _box.put(_savedSessionIsLiveKey, isLiveServerMode);
-    await _box.put(_savedAccessTokenKey, accessToken ?? '');
-    await _box.put(_savedRefreshTokenKey, refreshToken ?? '');
+    if (isEncrypted) {
+      await _box.put(_savedAccessTokenKey, accessToken ?? '');
+      await _box.put(_savedRefreshTokenKey, refreshToken ?? '');
+    } else {
+      _ephemeralAccessToken = accessToken ?? '';
+      _ephemeralRefreshToken = refreshToken ?? '';
+      await _box.delete(_savedAccessTokenKey);
+      await _box.delete(_savedRefreshTokenKey);
+    }
   }
 
   Future<void> updateSavedSessionUser(StaffUser user) async {
@@ -444,6 +534,8 @@ class AppPreferences {
   }
 
   Future<void> clearSavedSession() async {
+    _ephemeralAccessToken = '';
+    _ephemeralRefreshToken = '';
     await _box.delete(_savedAccessTokenKey);
     await _box.delete(_savedRefreshTokenKey);
     await _box.delete(_savedSessionIsLiveKey);
@@ -537,11 +629,29 @@ class MemoryAppPreferences implements AppPreferences {
   final Map<String, dynamic> _data = {};
 
   @override
+  bool get isEncrypted => true;
+
+  @override
+  String _ephemeralAccessToken = '';
+
+  @override
+  String _ephemeralRefreshToken = '';
+
+  @override
+  Uint8List? _cachedPinnedCaPem;
+
+  @override
+  Future<Uint8List?> loadPinnedCaPem() async => _cachedPinnedCaPem;
+
+  @override
+  Uint8List? get cachedPinnedCaPem => _cachedPinnedCaPem;
+
+  @override
   Box<dynamic> get _box => throw UnimplementedError();
 
   @override
   String get lanServerUrl =>
-      (_data['lan_server_url'] as String?) ?? 'http://10.0.2.251:8080';
+      (_data['lan_server_url'] as String?) ?? 'https://chat.bvdkkh.local';
 
   @override
   Future<void> setLanServerUrl(String url) async {
@@ -598,7 +708,7 @@ class MemoryAppPreferences implements AppPreferences {
   }
 
   @override
-  String get updateSourceName => (_data['update_source'] as String?) ?? 'auto';
+  String get updateSourceName => (_data['update_source'] as String?) ?? 'lan';
 
   @override
   Future<void> setUpdateSourceName(String source) async {
@@ -790,8 +900,36 @@ class MemoryAppPreferences implements AppPreferences {
   String get quickLockPin => (_data['quick_lock_pin'] as String?) ?? '';
 
   @override
+  String _hashPin(String rawPin) {
+    final salt = getOrCreateDeviceId();
+    final digest = sha256.convert(utf8.encode('$salt:${rawPin.trim()}'));
+    return 'sha256:$digest';
+  }
+
+  @override
   Future<void> setQuickLockPin(String pin) async {
-    _data['quick_lock_pin'] = pin.trim();
+    final trimmed = pin.trim();
+    if (trimmed.isEmpty) {
+      _data['quick_lock_pin'] = '';
+      return;
+    }
+    _data['quick_lock_pin'] =
+        trimmed.startsWith('sha256:') ? trimmed : _hashPin(trimmed);
+  }
+
+  @override
+  bool verifyQuickLockPin(String input) {
+    final stored = quickLockPin;
+    if (stored.isEmpty) return true;
+    final trimmed = input.trim();
+    if (stored.startsWith('sha256:')) {
+      return _hashPin(trimmed) == stored;
+    }
+    if (trimmed == stored) {
+      _data['quick_lock_pin'] = _hashPin(trimmed);
+      return true;
+    }
+    return false;
   }
 
   @override
@@ -835,7 +973,7 @@ class MemoryAppPreferences implements AppPreferences {
       (_data['saved_employee_code'] as String?) ?? '';
 
   @override
-  String get savedPassword => (_data['saved_password'] as String?) ?? '';
+  String get savedPassword => '';
 
   @override
   bool get hasSavedCredentials =>
@@ -848,7 +986,7 @@ class MemoryAppPreferences implements AppPreferences {
   }) async {
     _data['remember_credentials'] = true;
     _data['saved_employee_code'] = employeeCode.trim().toUpperCase();
-    _data['saved_password'] = password;
+    _data.remove('saved_password');
   }
 
   @override

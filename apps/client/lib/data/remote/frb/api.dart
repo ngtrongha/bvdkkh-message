@@ -76,18 +76,65 @@ Future<LanHttpResponseDto> lanHttpRequest({
   pinnedCaPem: pinnedCaPem,
 );
 
+/// Verifies a detached Ed25519 signature (used for signed LAN release manifests).
+bool verifyEd25519Signature({
+  required String publicKeyB64,
+  required List<int> message,
+  required String signatureB64,
+}) => RustLib.instance.api.crateApiVerifyEd25519Signature(
+  publicKeyB64: publicKeyB64,
+  message: message,
+  signatureB64: signatureB64,
+);
+
+/// Uploads a local file directly as a raw binary body to the hospital LAN server.
+Future<LanHttpResponseDto> lanHttpUploadFile({
+  required String method,
+  required String url,
+  required String filePath,
+  required String contentType,
+  String? bearerToken,
+  Uint8List? pinnedCaPem,
+}) => RustLib.instance.api.crateApiLanHttpUploadFile(
+  method: method,
+  url: url,
+  filePath: filePath,
+  contentType: contentType,
+  bearerToken: bearerToken,
+  pinnedCaPem: pinnedCaPem,
+);
+
+/// Downloads a LAN server file directly to disk without Base64 RAM overhead.
+Future<int> lanHttpDownloadFile({
+  required String url,
+  required String destPath,
+  String? bearerToken,
+  Uint8List? pinnedCaPem,
+}) => RustLib.instance.api.crateApiLanHttpDownloadFile(
+  url: url,
+  destPath: destPath,
+  bearerToken: bearerToken,
+  pinnedCaPem: pinnedCaPem,
+);
+
 /// Connects to the hospital WebSocket gateway and streams JSON events to Dart.
 Stream<String> connectWsStream({
   required String wsUrl,
   required String bearerToken,
+  Uint8List? pinnedCaPem,
 }) => RustLib.instance.api.crateApiConnectWsStream(
   wsUrl: wsUrl,
   bearerToken: bearerToken,
+  pinnedCaPem: pinnedCaPem,
 );
 
 /// Sends a JSON `ClientWsEvent` over the active WebSocket connection.
 Future<void> wsSendEvent({required String eventJson}) =>
     RustLib.instance.api.crateApiWsSendEvent(eventJson: eventJson);
+
+/// Updates the Bearer token used for subsequent WebSocket reconnect handshakes.
+Future<void> wsUpdateToken({required String bearerToken}) =>
+    RustLib.instance.api.crateApiWsUpdateToken(bearerToken: bearerToken);
 
 /// Closes the active WebSocket connection gracefully.
 Future<void> wsDisconnect() => RustLib.instance.api.crateApiWsDisconnect();

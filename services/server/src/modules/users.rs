@@ -7,7 +7,9 @@ use crate::modules::access::{
 };
 use crate::modules::audit::{record_audit_event, record_audit_event_ex, record_security_event};
 use shared_protocol::auth::{AuditCategory, AuditOutcome, AuditSeverity};
-use crate::security::{RequireAuth, hash_password, sha256_hex, validate_uploaded_file, verify_password};
+use crate::security::{
+    RequireAuth, hash_password_async, sha256_hex, validate_uploaded_file, verify_password_async,
+};
 use crate::state::AppState;
 use crate::store::DataStore;
 use axum::{
@@ -164,7 +166,7 @@ pub async fn change_my_password(
             "New password must be at least 8 characters".to_string(),
         ));
     }
-    let new_hash = hash_password(&req.new_password)?;
+    let new_hash = hash_password_async(req.new_password.clone()).await?;
 
     match &state.store {
         DataStore::Memory(mem) => {
@@ -200,7 +202,7 @@ pub async fn change_my_password(
                     "Password not set for account".to_string(),
                 ));
             };
-            if !verify_password(&req.current_password, &stored_hash)? {
+            if !verify_password_async(req.current_password.clone(), stored_hash).await? {
                 let _ = record_security_event(
                     &state.store,
                     Some(claims.sub),
@@ -634,4 +636,124 @@ pub async fn get_user_avatar(
             }))
         }
     }
+}
+
+/// Streams a user's avatar as raw image bytes with ETag (`"v<ver>"`) and 304 support.
+pub async fn get_user_avatar_raw(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    headers: axum::http::HeaderMap,
+    Path(target_user_id): Path<Uuid>,
+) -> Result<axum::response::Response, AppError> {
+    use axum::body::Body;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::Response;
+
+    if claims.sub != target_user_id {
+        let viewer = resolve_user_access(&state, claims.sub).await?;
+        let mut allowed = viewer.has_permission(Permission::ManageUsers);
+        if !allowed
+            && let Some(target_dept_id) = get_user_department_id(&state, target_user_id).await
+        {
+            let all_departments = load_all_departments(&state).await?;
+            let visible_depts = compute_visible_department_ids(&viewer, &all_departments);
+            allowed = can_see_user(&viewer, target_user_id, target_dept_id, &visible_depts);
+        }
+        if !allowed {
+            allowed = shares_conversation(&state, claims.sub, target_user_id).await;
+        }
+        if !allowed {
+            return Err(AppError::Forbidden(
+                "Not allowed to view this user's avatar".to_string(),
+            ));
+        }
+    }
+
+    let (avatar_version, mime_type, object_key, mem_bytes) = match &state.store {
+        DataStore::Memory(mem) => {
+            if let Some((ver, mime, key)) = mem.get_user_avatar_object(target_user_id).await {
+                (ver, mime, Some(key), None)
+            } else if let Some((ver, mime, bytes)) = mem.get_user_avatar(target_user_id).await {
+                (ver, mime, None, Some(bytes))
+            } else {
+                return Err(AppError::NotFound("Avatar not found".to_string()));
+            }
+        }
+        DataStore::Postgres(pool) => {
+            let meta = sqlx::query(
+                "SELECT avatar_version, avatar_object_key, avatar_mime_type FROM users WHERE id = $1",
+            )
+            .bind(target_user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("get avatar meta failed: {e}")))?
+            .ok_or_else(|| AppError::NotFound("Avatar not found".to_string()))?;
+            let ver: i64 = meta.get("avatar_version");
+            let key: Option<String> = meta.get("avatar_object_key");
+            let mime: Option<String> = meta.get("avatar_mime_type");
+            if let Some(k) = key {
+                (ver, mime.unwrap_or_else(|| "image/png".to_string()), Some(k), None)
+            } else {
+                let row = sqlx::query(
+                    "SELECT mime_type, data FROM user_avatars WHERE user_id = $1",
+                )
+                .bind(target_user_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("get avatar failed: {e}")))?
+                .ok_or_else(|| AppError::NotFound("Avatar not found".to_string()))?;
+                (ver, row.get::<String, _>("mime_type"), None, Some(row.get::<Vec<u8>, _>("data")))
+            }
+        }
+    };
+
+    let etag = format!("\"v{avatar_version}\"");
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == etag)
+    {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, HeaderValue::from_str(&etag).unwrap())
+            .header(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=3600"),
+            )
+            .body(Body::empty())
+            .map_err(|e| AppError::Internal(format!("build 304 response failed: {e}")));
+    }
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&mime_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("image/png")),
+        )
+        .header(
+            header::ETAG,
+            HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"v0\"")),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        );
+
+    if let (Some(key), Some(minio)) = (object_key, &state.infra.minio)
+        && let Some((_m, len, resp)) = minio.get_object_stream(&key).await?
+    {
+        if let Some(cl) = len {
+            builder = builder.header(header::CONTENT_LENGTH, cl.to_string());
+        }
+        return builder
+            .body(crate::infra::minio::response_to_stream_body(resp))
+            .map_err(|e| AppError::Internal(format!("build avatar stream failed: {e}")));
+    }
+
+    let bytes = mem_bytes.ok_or_else(|| AppError::NotFound("Avatar not found".to_string()))?;
+    builder = builder.header(header::CONTENT_LENGTH, bytes.len().to_string());
+    builder
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::Internal(format!("build avatar response failed: {e}")))
 }

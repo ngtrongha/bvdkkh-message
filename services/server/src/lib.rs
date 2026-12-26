@@ -21,8 +21,9 @@ use tower_http::{limit::RequestBodyLimitLayer, set_header::SetResponseHeaderLaye
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
 
-    Router::new()
+    let standard_routes = Router::new()
         .route("/api/v1/health", get(health::health_check))
+        .route("/api/v1/health/metrics", get(health::admin_metrics))
         // Client release manifest & offline LAN auto-update downloads
         .route("/api/v1/releases/latest", get(releases::get_latest_release))
         .route(
@@ -44,6 +45,10 @@ pub fn build_router(state: AppState) -> Router {
             put(users::upload_my_avatar).delete(users::delete_my_avatar),
         )
         .route("/api/v1/users/{id}/avatar", get(users::get_user_avatar))
+        .route(
+            "/api/v1/users/{id}/avatar/raw",
+            get(users::get_user_avatar_raw),
+        )
         // Admin provisioning, dynamic RBAC positions, org unit CRUD & audit logs
         .route(
             "/api/v1/admin/users",
@@ -106,7 +111,7 @@ pub fn build_router(state: AppState) -> Router {
         // Organization directory
         .route("/api/v1/org/departments", get(org::list_departments))
         .route("/api/v1/org/staff", get(org::list_staff))
-        // Messaging, Vietnamese search, recall, reactions & WebSocket gateway
+        // Messaging, Vietnamese search, recall, reactions, urgent acks & WebSocket gateway
         .route(
             "/api/v1/conversations",
             get(chat::list_conversations).post(chat::create_conversation),
@@ -131,14 +136,26 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/conversations/{id}/messages/{msg_id}/reactions",
             post(chat::toggle_reaction),
         )
+        .route(
+            "/api/v1/conversations/{id}/messages/{msg_id}/ack",
+            post(chat::ack_urgent_message),
+        )
+        .route(
+            "/api/v1/conversations/{id}/messages/{msg_id}/acks",
+            get(chat::list_urgent_message_acks),
+        )
         .route("/api/v1/messages/search", get(chat::search_messages))
         .route("/api/v1/ws", get(chat::ws_handler))
-        // Media safety init, upload/download (MinIO + ClamAV) & LiveKit/coturn calls
+        // Media safety init, upload/download/stream (MinIO + ClamAV) & LiveKit/coturn calls
         .route("/api/v1/media/init", post(media::init_media_upload))
         .route("/api/v1/media/{id}/upload", put(media::upload_media_content))
         .route(
             "/api/v1/media/{id}/download",
             get(media::download_media_content),
+        )
+        .route(
+            "/api/v1/media/{id}/stream",
+            get(media::stream_media_content),
         )
         // Personal cloud documents (My Document) & hierarchical folder tree
         .route("/api/v1/documents", get(documents::get_workspace))
@@ -165,13 +182,28 @@ pub fn build_router(state: AppState) -> Router {
             get(documents::download_document),
         )
         .route(
+            "/api/v1/documents/{id}/stream",
+            get(documents::stream_document),
+        )
+        .route(
             "/api/v1/documents/{id}/to-attachment",
             post(documents::document_to_attachment),
         )
         .route("/api/v1/calls/token", post(call::request_call_token))
         .route("/api/v1/calls/history", get(call::list_call_history))
         .route("/api/v1/calls/livekit-webhook", post(call::livekit_webhook))
-        .layer(RequestBodyLimitLayer::new(max_body))
+        .layer(RequestBodyLimitLayer::new(max_body));
+
+    // Dedicated binary streaming upload route supporting medical/DICOM files up to 512 MiB
+    let raw_upload_route = Router::new()
+        .route(
+            "/api/v1/media/{id}/upload-raw",
+            put(media::upload_media_raw),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024));
+
+    standard_routes
+        .merge(raw_upload_route)
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),

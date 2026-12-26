@@ -1,8 +1,9 @@
 use crate::error::AppError;
 use crate::modules::access::{
-    load_all_departments, parse_opt_uuid_list_json, parse_permissions_json, parse_uuid_list_json,
-    permissions_to_json, require_any_permission, require_permission, uuid_list_to_json,
-    would_create_department_cycle,
+    build_connected_user_meta, load_all_departments, load_all_departments_cached,
+    parse_opt_uuid_list_json, parse_permissions_json, parse_uuid_list_json, permissions_to_json,
+    refresh_connected_users_meta, require_any_permission, require_permission, resolve_user_access,
+    uuid_list_to_json, would_create_department_cycle,
 };
 use crate::modules::audit::{
     AuditQueryFilter, query_audit_logs, record_audit_event, record_audit_event_ex,
@@ -468,6 +469,12 @@ pub async fn update_user(
     )
     .await;
 
+    if let Ok(access) = resolve_user_access(&state, user_id).await {
+        let all_depts = load_all_departments_cached(&state).await;
+        let meta = build_connected_user_meta(&access, &all_depts);
+        state.hub.update_user_meta(user_id, meta).await;
+    }
+
     Ok(Json(summary))
 }
 
@@ -725,6 +732,10 @@ pub async fn update_user_status(
         AccountStatus::Suspended | AccountStatus::Deactivated
     ) {
         state
+            .infra
+            .mark_user_revoked(user_id, state.security.tokens.ttl_seconds().max(60) as u64)
+            .await;
+        state
             .hub
             .force_logout_user(user_id, "account_suspended_by_admin")
             .await;
@@ -786,6 +797,10 @@ pub async fn revoke_user_sessions(
         }
     };
 
+    state
+        .infra
+        .mark_user_revoked(user_id, state.security.tokens.ttl_seconds().max(60) as u64)
+        .await;
     let disconnected_sockets = state
         .hub
         .force_logout_user(user_id, "session_revoked_by_admin")
@@ -934,6 +949,7 @@ pub async fn create_department(
     )
     .await;
 
+    refresh_connected_users_meta(&state).await;
     Ok(Json(dto))
 }
 
@@ -1048,6 +1064,7 @@ pub async fn update_department(
     )
     .await;
 
+    refresh_connected_users_meta(&state).await;
     Ok(Json(dto))
 }
 
@@ -1111,6 +1128,7 @@ pub async fn delete_department(
     )
     .await;
 
+    refresh_connected_users_meta(&state).await;
     Ok(Json(DeleteResponse {
         deleted: true,
         id: dept_id,
@@ -1359,6 +1377,7 @@ pub async fn update_position(
     )
     .await;
 
+    refresh_connected_users_meta(&state).await;
     Ok(Json(dto))
 }
 
@@ -1415,6 +1434,7 @@ pub async fn delete_position(
     )
     .await;
 
+    refresh_connected_users_meta(&state).await;
     Ok(Json(DeleteResponse {
         deleted: true,
         id: pos_id,

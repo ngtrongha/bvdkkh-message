@@ -84,6 +84,25 @@ fn envelope_encryptor_round_trip_and_tamper_detection() {
 }
 
 #[test]
+fn envelope_encryptor_supports_key_rotation() {
+    let key_v1 = "11".repeat(32);
+    let key_v2 = "22".repeat(32);
+    let enc_v1 = EnvelopeEncryptor::from_hex(&key_v1, 1).expect("init v1");
+    let old_payload = enc_v1.encrypt(b"old message v1").expect("encrypt v1");
+    assert_eq!(old_payload.key_version, 1);
+
+    let enc_v2 =
+        EnvelopeEncryptor::from_hex_with_previous(&key_v2, 2, Some(&format!("1:{key_v1}")))
+            .expect("init v2 with previous v1");
+    let new_payload = enc_v2.encrypt(b"new message v2").expect("encrypt v2");
+    assert_eq!(new_payload.key_version, 2);
+
+    assert_eq!(enc_v2.decrypt(&old_payload).expect("decrypt v1"), b"old message v1");
+    assert_eq!(enc_v2.decrypt(&new_payload).expect("decrypt v2"), b"new message v2");
+    assert!(enc_v1.decrypt(&new_payload).is_err());
+}
+
+#[test]
 fn ed25519_token_sign_verify_and_tamper_rejection() {
     let tokens = TokenService::generate_ephemeral(900);
     let user_id = Uuid::now_v7();

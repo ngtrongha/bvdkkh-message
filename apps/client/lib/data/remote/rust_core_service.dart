@@ -25,12 +25,37 @@ abstract interface class RustCoreService {
     Uint8List? pinnedCaPem,
   });
 
+  bool verifyEd25519Signature({
+    required String publicKeyB64,
+    required List<int> message,
+    required String signatureB64,
+  });
+
+  Future<LanHttpResult> lanHttpUploadFile({
+    required String method,
+    required String url,
+    required String filePath,
+    required String contentType,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  });
+
+  Future<int> lanHttpDownloadFile({
+    required String url,
+    required String destPath,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  });
+
   Stream<String> connectWsStream({
     required String wsUrl,
     required String bearerToken,
+    Uint8List? pinnedCaPem,
   });
 
   Future<void> wsSendEvent(String eventJson);
+
+  Future<void> wsUpdateToken(String bearerToken);
 
   Future<void> wsDisconnect();
 }
@@ -100,13 +125,44 @@ final class DartFallbackRustCoreService implements RustCoreService {
       throw UnsupportedError('lanHttpRequest requires native Rust client_core');
 
   @override
+  bool verifyEd25519Signature({
+    required String publicKeyB64,
+    required List<int> message,
+    required String signatureB64,
+  }) => false;
+
+  @override
+  Future<LanHttpResult> lanHttpUploadFile({
+    required String method,
+    required String url,
+    required String filePath,
+    required String contentType,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) async =>
+      throw UnsupportedError('lanHttpUploadFile requires native Rust client_core');
+
+  @override
+  Future<int> lanHttpDownloadFile({
+    required String url,
+    required String destPath,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) async =>
+      throw UnsupportedError('lanHttpDownloadFile requires native Rust client_core');
+
+  @override
   Stream<String> connectWsStream({
     required String wsUrl,
     required String bearerToken,
+    Uint8List? pinnedCaPem,
   }) => const Stream.empty();
 
   @override
   Future<void> wsSendEvent(String eventJson) async {}
+
+  @override
+  Future<void> wsUpdateToken(String bearerToken) async {}
 
   @override
   Future<void> wsDisconnect() async {}

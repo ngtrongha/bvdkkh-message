@@ -1,3 +1,3 @@
 pub mod hub;
 
-pub use hub::RealtimeHub;
+pub use hub::{ConnectedUserMeta, RealtimeHub};

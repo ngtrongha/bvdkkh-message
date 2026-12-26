@@ -1,6 +1,10 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:hospital_chat/core/services/app_storage_paths.dart';
 import 'package:hospital_chat/data/local/db/app_database.dart';
 import 'package:hospital_chat/data/local/preferences/app_preferences.dart';
 import 'package:hospital_chat/data/remote/realtime_sync_service.dart';
@@ -120,6 +124,33 @@ void main() {
     expect(bs2.avatarVersion, 5);
   });
 
+  test('unreadCount increments for incoming message in inactive room and resets on read',
+      () async {
+    await repo.seedDemoHospitalDataIfEmpty();
+    final sync = RealtimeSyncService(
+      database: db,
+      rustCore: const DartFallbackRustCoreService(),
+    );
+    sync.currentUserIdProvider = () => 'u-me';
+    sync.activeConversationIdProvider = () => 'conv-cc-team';
+
+    final before = (await repo.watchConversations().first)
+        .firstWhere((c) => c.id == 'conv-noi-giao-ban');
+    final initialUnread = before.unreadCount;
+
+    await sync.handleIncomingJsonForTesting(
+      '{"event":"new_message","payload":{"id":"unread-msg-1","conversation_id":"conv-noi-giao-ban","client_msg_id":"cm-unread-1","sender_id":"u-bs-1","sender_name":"BS. Lan","seq_id":999,"kind":"text","body":"Cập nhật ca trực","is_urgent":false,"created_at":"2026-12-25T10:00:00Z"}}',
+    );
+    final after = (await repo.watchConversations().first)
+        .firstWhere((c) => c.id == 'conv-noi-giao-ban');
+    expect(after.unreadCount, initialUnread + 1);
+
+    await repo.markConversationRead('conv-noi-giao-ban');
+    final reset = (await repo.watchConversations().first)
+        .firstWhere((c) => c.id == 'conv-noi-giao-ban');
+    expect(reset.unreadCount, 0);
+  });
+
   test('normalizes Vietnamese diacritics including d-stroke', () {
     const core = DartFallbackRustCoreService();
     expect(
@@ -202,5 +233,91 @@ void main() {
       ordered.map((m) => m.id).toList(),
       ['seed-msg-2', 'ord-1', 'ord-2', 'ord-pending'],
     );
+  });
+
+  test('shift logout wipe scrubs sensitive bytes from SQLite disk file and WAL',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('bvdkkh_wipe_test_');
+    final dbFile = File('${tempDir.path}${Platform.pathSeparator}chat.db');
+    final diskDb = openHospitalDatabase(databaseFileOverride: dbFile);
+    final diskRepo = ChatRepository(
+      database: diskDb,
+      preferences: MemoryAppPreferences(),
+      rustCore: const DartFallbackRustCoreService(),
+    );
+
+    try {
+      await diskRepo.seedDemoHospitalDataIfEmpty();
+      const secret = 'BENH_NHAN_SECRET_999';
+      await diskRepo.sendTextMessage(
+        conversationId: 'conv-cc-team',
+        senderId: 'u-me',
+        senderName: 'BS. A',
+        text: 'Thong tin mat $secret',
+      );
+      await diskDb.wipeAllForShiftLogout();
+      expect(await diskRepo.watchConversations().first, isEmpty);
+      expect(await diskRepo.searchMessages('BENH_NHAN_SECRET_999'), isEmpty);
+      await diskDb.close();
+
+      final needle = utf8.encode(secret);
+      for (final suffix in ['', '-wal']) {
+        final f = File('${dbFile.path}$suffix');
+        if (!await f.exists()) continue;
+        final bytes = await f.readAsBytes();
+        var found = false;
+        for (var i = 0; i <= bytes.length - needle.length; i++) {
+          var match = true;
+          for (var j = 0; j < needle.length; j++) {
+            if (bytes[i + j] != needle[j]) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            found = true;
+            break;
+          }
+        }
+        expect(found, isFalse, reason: 'Sensitive text remained in ${f.path}');
+      }
+    } finally {
+      try {
+        await tempDir.delete(recursive: true);
+      } catch (_) {}
+    }
+  });
+
+  test('pruneOldCacheFiles removes only expired files in cache and updates dirs',
+      () async {
+    final tempRoot = await Directory.systemTemp.createTemp('bvdkkh_prune_test_');
+    AppStoragePaths.debugOverrideRootPath = tempRoot.path;
+    try {
+      final mediaDir = await AppStoragePaths.mediaCacheDir();
+      final updatesDir = await AppStoragePaths.updatesDir();
+      final oldMedia = File('${mediaDir.path}${Platform.pathSeparator}old.bin');
+      final newMedia = File('${mediaDir.path}${Platform.pathSeparator}new.bin');
+      final oldUpdate =
+          File('${updatesDir.path}${Platform.pathSeparator}old.exe');
+      await oldMedia.writeAsString('old');
+      await newMedia.writeAsString('new');
+      await oldUpdate.writeAsString('old-installer');
+
+      final now = DateTime.now();
+      await oldMedia.setLastModified(now.subtract(const Duration(days: 10)));
+      await oldUpdate.setLastModified(now.subtract(const Duration(days: 9)));
+      await newMedia.setLastModified(now.subtract(const Duration(days: 1)));
+
+      final removed = await AppStoragePaths.pruneOldCacheFiles(now: now);
+      expect(removed, 2);
+      expect(await oldMedia.exists(), isFalse);
+      expect(await oldUpdate.exists(), isFalse);
+      expect(await newMedia.exists(), isTrue);
+    } finally {
+      AppStoragePaths.resetCache();
+      try {
+        await tempRoot.delete(recursive: true);
+      } catch (_) {}
+    }
   });
 }

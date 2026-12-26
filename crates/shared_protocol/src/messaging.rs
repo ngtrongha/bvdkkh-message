@@ -134,6 +134,8 @@ pub struct ConversationSummaryDto {
     pub member_count: u32,
     #[serde(default)]
     pub peer_user_id: Option<Uuid>,
+    #[serde(default)]
+    pub unread_count: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +158,14 @@ pub struct MessageReactionDto {
     pub user_id: Uuid,
     pub reaction: String,
     pub added: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UrgentMessageAckDto {
+    pub message_id: Uuid,
+    pub user_id: Uuid,
+    pub full_name: String,
+    pub acked_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +248,13 @@ pub enum ServerWsEvent {
         user_id: Uuid,
         reaction: String,
         added: bool,
+    },
+    UrgentMessageAcked {
+        conversation_id: Uuid,
+        message_id: Uuid,
+        user_id: Uuid,
+        full_name: String,
+        acked_at: DateTime<Utc>,
     },
     ReadReceipt {
         conversation_id: Uuid,

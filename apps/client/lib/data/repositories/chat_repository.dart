@@ -236,6 +236,53 @@ class ChatRepository {
   Future<void> saveDraft(String conversationId, String text) =>
       _prefs.setDraft(conversationId, text);
 
+  Future<int> loadOlderMessages({
+    required HospitalApiClient api,
+    required String baseUrl,
+    required String accessToken,
+    required String conversationId,
+    required int beforeSeqId,
+    int limit = 50,
+  }) async {
+    final messages = await api.fetchMessages(
+      baseUrl: baseUrl,
+      accessToken: accessToken,
+      conversationId: conversationId,
+      beforeSeqId: beforeSeqId,
+      limit: limit,
+    );
+    for (final m in messages) {
+      final searchText = MessageMediaCodec.searchTextForBody(m.body);
+      final preview = MessageMediaCodec.previewTextForBody(
+        m.body,
+        isUrgent: m.isUrgent,
+      );
+      await _db.upsertIncomingMessage(
+        message: LocalMessagesCompanion.insert(
+          id: m.id,
+          conversationId: m.conversationId,
+          clientMsgId: m.clientMsgId,
+          senderId: m.senderId,
+          senderName: m.senderName,
+          seqId: Value(m.seqId),
+          kind: MessageMediaCodec.kindOfBody(m.body),
+          bodyJson: jsonEncode(m.body.toJson()),
+          searchText: searchText,
+          searchNormalized: _rustCore.normalizeVietnameseForSearch(searchText),
+          status: m.status.name,
+          replyToId: Value(m.replyToId),
+          isUrgent: Value(m.isUrgent),
+          createdAt: m.createdAt,
+          createdAtMs: Value(m.createdAt.millisecondsSinceEpoch),
+        ),
+        previewText: preview,
+        timestamp: m.createdAt,
+        isUrgent: m.isUrgent,
+      );
+    }
+    return messages.length;
+  }
+
   Future<void> syncAllFromServer({
     required HospitalApiClient api,
     required String baseUrl,
@@ -325,6 +372,7 @@ class ChatRepository {
               peerUserId: Value(c.peerUserId),
               isE2ee: Value(c.isE2ee),
               lastSeqId: Value(c.lastSeqId),
+              unreadCount: Value(c.unreadCount),
               lastMessagePreview: Value(c.lastMessagePreview),
               lastMessageAt: Value(c.lastMessageAt),
             ),

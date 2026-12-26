@@ -95,3 +95,19 @@ final mutedConversationsProvider =
     NotifierProvider<MutedConversationsNotifier, Set<String>>(
       MutedConversationsNotifier.new,
     );
+
+class UrgentMessageAcksNotifier extends Notifier<Map<String, Set<String>>> {
+  @override
+  Map<String, Set<String>> build() => const <String, Set<String>>{};
+
+  void recordAck(String messageId, String userId) {
+    final existing = state[messageId] ?? const <String>{};
+    if (existing.contains(userId)) return;
+    state = {...state, messageId: {...existing, userId}};
+  }
+}
+
+final urgentMessageAcksProvider =
+    NotifierProvider<UrgentMessageAcksNotifier, Map<String, Set<String>>>(
+      UrgentMessageAcksNotifier.new,
+    );

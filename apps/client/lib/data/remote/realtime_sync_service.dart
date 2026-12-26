@@ -23,11 +23,16 @@ class RealtimeSyncService {
   StreamSubscription<String>? _sub;
 
   void Function(String reason)? onForceLogout;
+  Future<String?> Function()? onWsUnauthorizedRefresh;
   void Function(Map<String, dynamic> callSignal)? onCallSignal;
   Future<void> Function()? onRefreshConversationsRequested;
   void Function(String userId, PresenceStatus presence)? onPresenceChanged;
   void Function(String userId, int avatarVersion)? onAvatarUpdated;
   void Function(ChatMessage message, String preview)? onNewMessageReceived;
+  void Function(String messageId, String userId, String fullName)?
+      onUrgentMessageAcked;
+  String? Function()? activeConversationIdProvider;
+  String? Function()? currentUserIdProvider;
 
   static PresenceStatus parsePresenceWire(String raw) => switch (raw) {
     'online' => PresenceStatus.online,
@@ -60,12 +65,17 @@ class RealtimeSyncService {
   Future<void> connect({
     required String baseUrl,
     required String accessToken,
+    Uint8List? pinnedCaPem,
   }) async {
     await disconnect();
     final wsUrl = toWsUrl(baseUrl);
     ClientLogService.instance.info('ws', 'Connecting WebSocket to $wsUrl');
     _sub = _rustCore
-        .connectWsStream(wsUrl: wsUrl, bearerToken: accessToken)
+        .connectWsStream(
+          wsUrl: wsUrl,
+          bearerToken: accessToken,
+          pinnedCaPem: pinnedCaPem,
+        )
         .listen(
           handleIncomingJsonForTesting,
           onError: (Object err, StackTrace st) {
@@ -94,6 +104,21 @@ class RealtimeSyncService {
     final json = jsonEncode({
       'event': 'set_presence',
       'payload': {'presence': presenceToWire(status)},
+    });
+    return _rustCore.wsSendEvent(json);
+  }
+
+  Future<void> sendAckRead({
+    required String conversationId,
+    required int lastReadSeqId,
+  }) {
+    if (lastReadSeqId <= 0) return Future.value();
+    final json = jsonEncode({
+      'event': 'ack_read',
+      'payload': {
+        'conversation_id': conversationId,
+        'last_read_seq_id': lastReadSeqId,
+      },
     });
     return _rustCore.wsSendEvent(json);
   }
@@ -153,6 +178,11 @@ class RealtimeSyncService {
           );
           final normalized = _rustCore.normalizeVietnameseForSearch(searchText);
           final existsConv = await _db.hasConversation(convId);
+          final currentUid = currentUserIdProvider?.call();
+          final activeConvId = activeConversationIdProvider?.call();
+          final shouldIncrementUnread =
+              (currentUid == null || senderId != currentUid) &&
+              convId != activeConvId;
           await _db.upsertIncomingMessage(
             message: LocalMessagesCompanion.insert(
               id: msgId,
@@ -173,6 +203,7 @@ class RealtimeSyncService {
             previewText: preview,
             timestamp: createdAt,
             isUrgent: isUrgent,
+            incrementUnread: shouldIncrementUnread,
           );
           if (!existsConv) {
             await onRefreshConversationsRequested?.call();
@@ -195,6 +226,13 @@ class RealtimeSyncService {
         case 'message_recalled':
           final msgId = payload['message_id'] as String;
           await _db.markMessageRecalled(msgId);
+        case 'urgent_message_acked':
+          final msgId = payload['message_id'] as String?;
+          final uid = payload['user_id'] as String?;
+          final name = payload['full_name'] as String? ?? 'Nhân viên';
+          if (msgId != null && uid != null) {
+            onUrgentMessageAcked?.call(msgId, uid, name);
+          }
         case 'presence_update':
           final userId = payload['user_id'] as String;
           final rawPresence = payload['presence'] as String? ?? 'offline';
@@ -230,6 +268,14 @@ class RealtimeSyncService {
         case 'force_logout':
           final reason = payload['reason'] as String? ?? 'session_revoked';
           onForceLogout?.call(reason);
+        case 'error':
+          final code = payload['code'] as String?;
+          if (code == 'ws_unauthorized') {
+            final fresh = await onWsUnauthorizedRefresh?.call();
+            if (fresh != null && fresh.isNotEmpty) {
+              await _rustCore.wsUpdateToken(fresh);
+            }
+          }
         default:
           break;
       }

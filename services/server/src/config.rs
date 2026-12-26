@@ -18,6 +18,8 @@ pub struct AppConfig {
     pub turn_url: Option<String>,
     pub turn_shared_secret: Option<String>,
     pub envelope_master_key_hex: Option<String>,
+    pub envelope_key_version: u16,
+    pub envelope_previous_keys: Option<String>,
     pub jwt_ed25519_private_key_b64: Option<String>,
     pub bootstrap_admin_password: Option<String>,
     pub access_token_ttl_seconds: i64,
@@ -27,6 +29,8 @@ pub struct AppConfig {
     pub log_format: String,
     pub log_retention_days: u32,
     pub log_max_file_mb: u64,
+    pub db_max_connections: u32,
+    pub gc_interval_seconds: u64,
     pub is_production: bool,
 }
 
@@ -49,6 +53,8 @@ impl Default for AppConfig {
             turn_url: None,
             turn_shared_secret: None,
             envelope_master_key_hex: None,
+            envelope_key_version: 1,
+            envelope_previous_keys: None,
             jwt_ed25519_private_key_b64: None,
             bootstrap_admin_password: None,
             access_token_ttl_seconds: 900,
@@ -58,6 +64,8 @@ impl Default for AppConfig {
             log_format: "json".to_string(),
             log_retention_days: 30,
             log_max_file_mb: 50,
+            db_max_connections: 50,
+            gc_interval_seconds: 3600,
             is_production: false,
         }
     }
@@ -94,6 +102,12 @@ impl AppConfig {
             turn_url: non_empty_env("TURN_URL"),
             turn_shared_secret: non_empty_env("TURN_SHARED_SECRET"),
             envelope_master_key_hex: non_empty_env("ENVELOPE_MASTER_KEY_HEX"),
+            envelope_key_version: env::var("ENVELOPE_KEY_VERSION")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .filter(|v: &u16| *v > 0)
+                .unwrap_or(1),
+            envelope_previous_keys: non_empty_env("ENVELOPE_PREVIOUS_KEYS"),
             jwt_ed25519_private_key_b64: non_empty_env("JWT_ED25519_PRIVATE_KEY_B64"),
             bootstrap_admin_password: non_empty_env("BOOTSTRAP_ADMIN_PASSWORD"),
             access_token_ttl_seconds: env::var("ACCESS_TOKEN_TTL_SECONDS")
@@ -120,6 +134,16 @@ impl AppConfig {
                 .and_then(|v| v.parse().ok())
                 .filter(|v: &u64| *v > 0)
                 .unwrap_or(50),
+            db_max_connections: env::var("DB_MAX_CONNECTIONS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .map(|v: u32| v.clamp(5, 200))
+                .unwrap_or(50),
+            gc_interval_seconds: env::var("GC_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .map(|v: u64| v.max(60))
+                .unwrap_or(3600),
             is_production: env_mode.eq_ignore_ascii_case("production"),
         }
     }

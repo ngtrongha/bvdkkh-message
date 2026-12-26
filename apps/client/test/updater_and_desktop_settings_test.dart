@@ -184,6 +184,60 @@ void main() {
     expect(requestedUris.last.host, 'api.github.com');
   });
 
+  test('default update source is LAN-only and Ed25519 manifest signature is enforced', () async {
+    final prefs = MemoryAppPreferences();
+    expect(prefs.updateSourceName, 'lan');
+
+    String manifestJson(String sig) => jsonEncode({
+      'version': '0.5.0',
+      'build_number': 10,
+      'tag': 'v0.5.0',
+      'signature': sig,
+      'artifacts': {
+        'windows_exe': {
+          'filename': 'setup.exe',
+          'url': '/api/v1/releases/download/setup.exe',
+          'sha256': 'a' * 64,
+          'size_bytes': 1234,
+        },
+      },
+    });
+
+    final rejectService = AppUpdaterService(
+      releaseSigningPublicKeyB64: 'pk-test',
+      verifySignature: ({required publicKeyB64, required message, required signatureB64}) =>
+          signatureB64 == 'valid-sig',
+      fetchText: (uri, {headers, timeout = const Duration(seconds: 10)}) async =>
+          (statusCode: 200, body: manifestJson('bad-sig')),
+    );
+    await expectLater(
+      rejectService.checkForUpdate(
+        source: UpdateSource.lan,
+        lanServerUrl: 'https://chat.bvdkkh.local',
+        githubRepo: '',
+        currentVersion: '0.1.0',
+        currentBuildNumber: 1,
+      ),
+      throwsA(isA<UpdateVerificationException>()),
+    );
+
+    final acceptService = AppUpdaterService(
+      releaseSigningPublicKeyB64: 'pk-test',
+      verifySignature: ({required publicKeyB64, required message, required signatureB64}) =>
+          signatureB64 == 'valid-sig',
+      fetchText: (uri, {headers, timeout = const Duration(seconds: 10)}) async =>
+          (statusCode: 200, body: manifestJson('valid-sig')),
+    );
+    final ok = await acceptService.checkForUpdate(
+      source: UpdateSource.lan,
+      lanServerUrl: 'https://chat.bvdkkh.local',
+      githubRepo: '',
+      currentVersion: '0.1.0',
+      currentBuildNumber: 1,
+    );
+    expect(ok?.version, '0.5.0');
+  });
+
   test('downloadAndVerify validates SHA-256, caches valid file, rejects mismatch', () async {
     final tempDir = await Directory.systemTemp.createTemp('bvdkkh_upd_test_');
     addTearDown(() async {

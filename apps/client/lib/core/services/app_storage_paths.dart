@@ -19,6 +19,8 @@ abstract final class AppStoragePaths {
   static const String voiceCacheFolderName = 'voice';
   static const String updatesFolderName = 'updates';
   static const String logsFolderName = 'logs';
+  static const String certsFolderName = 'certs';
+  static const String pinnedCaFileName = 'ca.crt';
   static const String databaseFileName = 'bvdkkh_chat.db';
 
   static Directory? _cachedRoot;
@@ -154,6 +156,13 @@ abstract final class AppStoragePaths {
 
   static Future<Directory> logsDir() => _ensureSubdir([logsFolderName]);
 
+  static Future<Directory> certsDir() => _ensureSubdir([certsFolderName]);
+
+  static Future<File> pinnedCaFile() async {
+    final dir = await certsDir();
+    return File(p.join(dir.path, pinnedCaFileName));
+  }
+
   /// Deletes cached files inside `cache/media` and `cache/voice` without
   /// touching `prefs/` or `db/`. Returns the number of deleted entries.
   static Future<int> clearCacheFiles() async {
@@ -172,6 +181,37 @@ abstract final class AppStoragePaths {
           }
         } catch (_) {
           // Ignore individual locked files (e.g. currently playing audio).
+        }
+      }
+    }
+    return removed;
+  }
+
+  /// Deletes stale files older than [maxAge] inside `cache/media`,
+  /// `cache/voice`, and `updates/`. Returns the number of deleted files.
+  static Future<int> pruneOldCacheFiles({
+    Duration maxAge = const Duration(days: 7),
+    DateTime? now,
+  }) async {
+    final cutoff = (now ?? DateTime.now()).subtract(maxAge);
+    var removed = 0;
+    final dirs = [
+      await mediaCacheDir(),
+      await voiceCacheDir(),
+      await updatesDir(),
+    ];
+    for (final dir in dirs) {
+      if (!await dir.exists()) continue;
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        try {
+          final stat = await entity.stat();
+          if (stat.modified.isBefore(cutoff)) {
+            await entity.delete();
+            removed++;
+          }
+        } catch (_) {
+          // Ignore locked or inaccessible files.
         }
       }
     }

@@ -59,7 +59,16 @@ impl ClamAvClient {
         }
     }
 
-    pub async fn scan_bytes(&self, bytes: &[u8]) -> Result<ClamScanOutcome, AppError> {
+    pub async fn scan_file(&self, path: &std::path::Path) -> Result<ClamScanOutcome, AppError> {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(AppError::Internal(format!(
+                    "Failed to open temp file for ClamAV scan: {e}"
+                )));
+            }
+        };
+
         let connect_res =
             tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&self.addr)).await;
         let mut stream = match connect_res {
@@ -72,12 +81,24 @@ impl ClamAvClient {
             return self.handle_unavailable(format!("write command failed: {e}"));
         }
 
-        for chunk in bytes.chunks(64 * 1024) {
-            let len = (chunk.len() as u32).to_be_bytes();
+        let mut chunk_buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match file.read(&mut chunk_buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(AppError::Internal(format!(
+                        "Failed to read temp file for ClamAV scan: {e}"
+                    )));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            let len = (n as u32).to_be_bytes();
             if let Err(e) = stream.write_all(&len).await {
                 return self.handle_unavailable(format!("write chunk len failed: {e}"));
             }
-            if let Err(e) = stream.write_all(chunk).await {
+            if let Err(e) = stream.write_all(&chunk_buf[..n]).await {
                 return self.handle_unavailable(format!("write chunk failed: {e}"));
             }
         }
@@ -85,9 +106,18 @@ impl ClamAvClient {
             return self.handle_unavailable(format!("write EOF chunk failed: {e}"));
         }
 
+        self.read_instream_reply(&mut stream, Duration::from_secs(60))
+            .await
+    }
+
+    async fn read_instream_reply(
+        &self,
+        stream: &mut TcpStream,
+        timeout: Duration,
+    ) -> Result<ClamScanOutcome, AppError> {
         let mut buf = Vec::with_capacity(256);
         let mut tmp = [0u8; 256];
-        let read_res = tokio::time::timeout(Duration::from_secs(15), async {
+        let read_res = tokio::time::timeout(timeout, async {
             loop {
                 match stream.read(&mut tmp).await {
                     Ok(0) => break,
@@ -129,6 +159,36 @@ impl ClamAvClient {
             return Ok(ClamScanOutcome::Clean);
         }
         self.handle_unavailable(format!("unexpected clamd scan reply: {reply}"))
+    }
+
+    pub async fn scan_bytes(&self, bytes: &[u8]) -> Result<ClamScanOutcome, AppError> {
+        let connect_res =
+            tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&self.addr)).await;
+        let mut stream = match connect_res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return self.handle_unavailable(format!("connect failed: {e}")),
+            Err(_) => return self.handle_unavailable("connect timed out".to_string()),
+        };
+
+        if let Err(e) = stream.write_all(b"zINSTREAM\0").await {
+            return self.handle_unavailable(format!("write command failed: {e}"));
+        }
+
+        for chunk in bytes.chunks(64 * 1024) {
+            let len = (chunk.len() as u32).to_be_bytes();
+            if let Err(e) = stream.write_all(&len).await {
+                return self.handle_unavailable(format!("write chunk len failed: {e}"));
+            }
+            if let Err(e) = stream.write_all(chunk).await {
+                return self.handle_unavailable(format!("write chunk failed: {e}"));
+            }
+        }
+        if let Err(e) = stream.write_all(&[0u8; 4]).await {
+            return self.handle_unavailable(format!("write EOF chunk failed: {e}"));
+        }
+
+        self.read_instream_reply(&mut stream, Duration::from_secs(15))
+            .await
     }
 
     fn handle_unavailable(&self, reason: String) -> Result<ClamScanOutcome, AppError> {
@@ -212,5 +272,19 @@ mod tests {
             client.scan_bytes(b"xx EICAR xx").await.unwrap(),
             ClamScanOutcome::Infected(sig) if sig.contains("Eicar")
         ));
+
+        let clean_path = std::env::temp_dir().join(format!("clam_clean_{}.bin", uuid::Uuid::now_v7()));
+        let bad_path = std::env::temp_dir().join(format!("clam_bad_{}.bin", uuid::Uuid::now_v7()));
+        tokio::fs::write(&clean_path, b"safe dicom slice").await.unwrap();
+        tokio::fs::write(&bad_path, b"prefix EICAR suffix").await.unwrap();
+
+        assert_eq!(client.scan_file(&clean_path).await.unwrap(), ClamScanOutcome::Clean);
+        assert!(matches!(
+            client.scan_file(&bad_path).await.unwrap(),
+            ClamScanOutcome::Infected(sig) if sig.contains("Eicar")
+        ));
+
+        let _ = std::fs::remove_file(&clean_path);
+        let _ = std::fs::remove_file(&bad_path);
     }
 }

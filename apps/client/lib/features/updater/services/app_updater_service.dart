@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
@@ -46,18 +47,43 @@ typedef UpdateLaunchProcessFn = Future<void> Function(
   List<String> arguments,
 );
 
+typedef UpdateVerifySignatureFn = bool Function({
+  required String publicKeyB64,
+  required List<int> message,
+  required String signatureB64,
+});
+
 class AppUpdaterService {
   AppUpdaterService({
     UpdateFetchTextFn? fetchText,
     UpdateDownloadFileFn? downloadToFile,
     UpdateLaunchProcessFn? launchDetached,
-  }) : _fetchText = fetchText ?? _defaultFetchText,
-       _downloadToFile = downloadToFile ?? _defaultDownloadToFile,
-       _launchDetached = launchDetached ?? _defaultLaunchDetached;
+    Uint8List? pinnedCaPem,
+    String? releaseSigningPublicKeyB64,
+    UpdateVerifySignatureFn? verifySignature,
+  }) : _fetchText = fetchText ?? _buildDefaultFetchText(pinnedCaPem),
+       _downloadToFile = downloadToFile ?? _buildDefaultDownloadToFile(pinnedCaPem),
+       _launchDetached = launchDetached ?? _defaultLaunchDetached,
+       _releaseSigningPublicKeyB64 =
+           releaseSigningPublicKeyB64 ?? AppBuildInfo.releaseSigningPublicKeyB64,
+       _verifySignature = verifySignature;
 
   final UpdateFetchTextFn _fetchText;
   final UpdateDownloadFileFn _downloadToFile;
   final UpdateLaunchProcessFn _launchDetached;
+  final String _releaseSigningPublicKeyB64;
+  final UpdateVerifySignatureFn? _verifySignature;
+
+  static HttpClient _createHttpClient(Uint8List? pinnedCaPem, Duration timeout) {
+    final SecurityContext? ctx;
+    if (pinnedCaPem != null && pinnedCaPem.isNotEmpty) {
+      ctx = SecurityContext(withTrustedRoots: false)
+        ..setTrustedCertificatesBytes(pinnedCaPem);
+    } else {
+      ctx = null;
+    }
+    return HttpClient(context: ctx)..connectionTimeout = timeout;
+  }
 
   static String _normalizeBaseUrl(String baseUrl) {
     final trimmed = baseUrl.trim();
@@ -66,65 +92,69 @@ class AppUpdaterService {
         : trimmed;
   }
 
-  static Future<({int statusCode, String body})> _defaultFetchText(
-    Uri uri, {
-    Map<String, String>? headers,
-    Duration timeout = const Duration(seconds: 15),
-  }) async {
-    final client = HttpClient()..connectionTimeout = timeout;
-    try {
-      final request = await client.getUrl(uri).timeout(timeout);
-      request.followRedirects = true;
-      request.headers.set(
-        HttpHeaders.userAgentHeader,
-        'BVDKKH-Message/${AppBuildInfo.version}',
-      );
-      headers?.forEach(request.headers.set);
-      final response = await request.close().timeout(timeout);
-      final body = await response.transform(utf8.decoder).join().timeout(timeout);
-      return (statusCode: response.statusCode, body: body);
-    } finally {
-      client.close(force: true);
-    }
+  static UpdateFetchTextFn _buildDefaultFetchText(Uint8List? pinnedCaPem) {
+    return (
+      Uri uri, {
+      Map<String, String>? headers,
+      Duration timeout = const Duration(seconds: 15),
+    }) async {
+      final client = _createHttpClient(pinnedCaPem, timeout);
+      try {
+        final request = await client.getUrl(uri).timeout(timeout);
+        request.followRedirects = true;
+        request.headers.set(
+          HttpHeaders.userAgentHeader,
+          'BVDKKH-Message/${AppBuildInfo.version}',
+        );
+        headers?.forEach(request.headers.set);
+        final response = await request.close().timeout(timeout);
+        final body = await response.transform(utf8.decoder).join().timeout(timeout);
+        return (statusCode: response.statusCode, body: body);
+      } finally {
+        client.close(force: true);
+      }
+    };
   }
 
-  static Future<void> _defaultDownloadToFile(
-    Uri uri,
-    File destination, {
-    void Function(int received, int total)? onProgress,
-    Duration timeout = const Duration(seconds: 15),
-  }) async {
-    final client = HttpClient()..connectionTimeout = timeout;
-    try {
-      final request = await client.getUrl(uri).timeout(timeout);
-      request.followRedirects = true;
-      request.headers.set(
-        HttpHeaders.userAgentHeader,
-        'BVDKKH-Message/${AppBuildInfo.version}',
-      );
-      final response = await request.close().timeout(timeout);
-      if (response.statusCode >= 400) {
-        throw UpdateHttpException(
-          response.statusCode,
-          'Không thể tải tệp cập nhật (${response.statusCode}).',
-        );
-      }
-      final total = response.contentLength > 0 ? response.contentLength : 0;
-      var received = 0;
-      final sink = destination.openWrite();
+  static UpdateDownloadFileFn _buildDefaultDownloadToFile(Uint8List? pinnedCaPem) {
+    return (
+      Uri uri,
+      File destination, {
+      void Function(int received, int total)? onProgress,
+      Duration timeout = const Duration(seconds: 15),
+    }) async {
+      final client = _createHttpClient(pinnedCaPem, timeout);
       try {
-        await for (final chunk in response) {
-          sink.add(chunk);
-          received += chunk.length;
-          onProgress?.call(received, total);
+        final request = await client.getUrl(uri).timeout(timeout);
+        request.followRedirects = true;
+        request.headers.set(
+          HttpHeaders.userAgentHeader,
+          'BVDKKH-Message/${AppBuildInfo.version}',
+        );
+        final response = await request.close().timeout(timeout);
+        if (response.statusCode >= 400) {
+          throw UpdateHttpException(
+            response.statusCode,
+            'Không thể tải tệp cập nhật (${response.statusCode}).',
+          );
         }
-        await sink.flush();
+        final total = response.contentLength > 0 ? response.contentLength : 0;
+        var received = 0;
+        final sink = destination.openWrite();
+        try {
+          await for (final chunk in response) {
+            sink.add(chunk);
+            received += chunk.length;
+            onProgress?.call(received, total);
+          }
+          await sink.flush();
+        } finally {
+          await sink.close();
+        }
       } finally {
-        await sink.close();
+        client.close(force: true);
       }
-    } finally {
-      client.close(force: true);
-    }
+    };
   }
 
   static Future<void> _defaultLaunchDetached(
@@ -353,7 +383,32 @@ class AppUpdaterService {
       return null;
     }
 
-    return remoteSemver.isNewerThan(currentSemver) ? candidate : null;
+    if (!remoteSemver.isNewerThan(currentSemver)) {
+      return null;
+    }
+
+    final pubKey = _releaseSigningPublicKeyB64.trim();
+    if (pubKey.isNotEmpty) {
+      final verifier = _verifySignature;
+      if (candidate.signature.trim().isEmpty || verifier == null) {
+        throw const UpdateVerificationException(
+          'Bản cập nhật thiếu chữ ký số Ed25519 hợp lệ.',
+        );
+      }
+      final payloadBytes = utf8.encode(candidate.canonicalSignaturePayload());
+      final ok = verifier(
+        publicKeyB64: pubKey,
+        message: payloadBytes,
+        signatureB64: candidate.signature.trim(),
+      );
+      if (!ok) {
+        throw const UpdateVerificationException(
+          'Chữ ký số Ed25519 của bản cập nhật không hợp lệ.',
+        );
+      }
+    }
+
+    return candidate;
   }
 
   WindowsInstallMode detectInstallMode({String? executablePath}) {

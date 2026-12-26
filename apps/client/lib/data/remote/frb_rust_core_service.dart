@@ -47,15 +47,67 @@ final class FrbRustCoreService implements RustCoreService {
   }
 
   @override
+  bool verifyEd25519Signature({
+    required String publicKeyB64,
+    required List<int> message,
+    required String signatureB64,
+  }) => frb_api.verifyEd25519Signature(
+    publicKeyB64: publicKeyB64,
+    message: message,
+    signatureB64: signatureB64,
+  );
+
+  @override
+  Future<LanHttpResult> lanHttpUploadFile({
+    required String method,
+    required String url,
+    required String filePath,
+    required String contentType,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) async {
+    final resp = await frb_api.lanHttpUploadFile(
+      method: method,
+      url: url,
+      filePath: filePath,
+      contentType: contentType,
+      bearerToken: bearerToken,
+      pinnedCaPem: pinnedCaPem,
+    );
+    return LanHttpResult(statusCode: resp.statusCode, body: resp.body);
+  }
+
+  @override
+  Future<int> lanHttpDownloadFile({
+    required String url,
+    required String destPath,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) => frb_api.lanHttpDownloadFile(
+    url: url,
+    destPath: destPath,
+    bearerToken: bearerToken,
+    pinnedCaPem: pinnedCaPem,
+  );
+
+  @override
   Stream<String> connectWsStream({
     required String wsUrl,
     required String bearerToken,
-  }) =>
-      frb_api.connectWsStream(wsUrl: wsUrl, bearerToken: bearerToken);
+    Uint8List? pinnedCaPem,
+  }) => frb_api.connectWsStream(
+    wsUrl: wsUrl,
+    bearerToken: bearerToken,
+    pinnedCaPem: pinnedCaPem,
+  );
 
   @override
   Future<void> wsSendEvent(String eventJson) =>
       frb_api.wsSendEvent(eventJson: eventJson);
+
+  @override
+  Future<void> wsUpdateToken(String bearerToken) =>
+      frb_api.wsUpdateToken(bearerToken: bearerToken);
 
   @override
   Future<void> wsDisconnect() => frb_api.wsDisconnect();

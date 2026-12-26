@@ -1,5 +1,5 @@
 use crate::error::AppError;
-use crate::security::{EnvelopeEncryptor, hash_password};
+use crate::security::{EnvelopeEncryptor, hash_password_async};
 use shared_protocol::auth::POS_ADMIN_IT;
 use shared_protocol::crypto::normalize_vietnamese;
 use sqlx::PgPool;
@@ -23,7 +23,7 @@ pub async fn bootstrap_postgres_if_empty(
     }
 
     tracing::info!("bootstrapping empty PostgreSQL database with departments and ADMIN001");
-    let admin_hash = hash_password(admin_password)?;
+    let admin_hash = hash_password_async(admin_password.to_string()).await?;
 
     let bgd_id = Uuid::now_v7();
     let cc_id = Uuid::now_v7();

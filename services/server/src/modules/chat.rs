@@ -1,7 +1,8 @@
 use crate::error::AppError;
 use crate::modules::access::{
-    build_presence_snapshot_for_viewer, can_see_user, compute_visible_department_ids,
-    get_user_department_id, load_all_departments, notify_visible_users_about_presence,
+    assert_conversation_member, build_connected_user_meta, build_presence_snapshot_for_viewer,
+    can_see_user, compute_visible_department_ids, get_user_department_id,
+    load_all_departments, load_all_departments_cached, notify_visible_users_about_presence,
     resolve_user_access,
 };
 use crate::modules::audit::record_audit_event;
@@ -34,6 +35,7 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 pub struct MessagesQuery {
     pub after_seq_id: Option<i64>,
+    pub before_seq_id: Option<i64>,
     pub limit: Option<i64>,
 }
 
@@ -65,6 +67,7 @@ pub async fn list_conversations(
             let rows = sqlx::query(
                 r#"
                 SELECT c.id, c.type, c.title, c.department_id, c.is_e2ee, c.last_seq_id,
+                       GREATEST(0, c.last_seq_id - m.last_read_seq_id)::bigint AS unread_count,
                        c.updated_at,
                        (SELECT COUNT(*)::int FROM conversation_members cm2 WHERE cm2.conversation_id = c.id) AS member_count,
                        (
@@ -176,6 +179,7 @@ pub async fn list_conversations(
                         last_message_at: last_created.or_else(|| Some(r.get("updated_at"))),
                         member_count,
                         peer_user_id,
+                        unread_count: r.get::<i64, _>("unread_count").max(0) as u32,
                     }
                 })
                 .collect();
@@ -302,6 +306,7 @@ pub async fn create_conversation(
                         last_message_at: Some(r.get("updated_at")),
                         member_count: 2,
                         peer_user_id: Some(peer_id),
+                        unread_count: 0,
                     }));
                 }
             }
@@ -379,6 +384,7 @@ pub async fn create_conversation(
                 last_message_at: None,
                 member_count: all_members.len() as u32,
                 peer_user_id,
+                unread_count: 0,
             }
         }
     };
@@ -708,11 +714,60 @@ async fn persist_and_fanout_message(
                     .unwrap_or_else(|_| "Unknown".to_string());
 
             let encrypted = state.security.envelope.encrypt(body.as_bytes())?;
-            let normalized = normalize_vietnamese(body);
             let mut tx = pool
                 .begin()
                 .await
                 .map_err(|e| AppError::Internal(format!("begin tx failed: {e}")))?;
+
+            // Idempotency: check if (sender_id, client_msg_id) already exists BEFORE
+            // advancing conversations.last_seq_id so retries never leave sequence gaps
+            // or broadcast phantom message IDs.
+            let existing_row = sqlx::query(
+                r#"
+                SELECT id, seq_id, kind, reply_to_id, is_urgent, recalled_at, created_at
+                FROM messages
+                WHERE sender_id = $1 AND client_msg_id = $2
+                "#,
+            )
+            .bind(sender_id)
+            .bind(client_msg_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("idempotency lookup failed: {e}")))?;
+
+            if let Some(r) = existing_row {
+                tx.commit()
+                    .await
+                    .map_err(|e| AppError::Internal(format!("commit idempotent read failed: {e}")))?;
+                return Ok(SyncMessageItem {
+                    id: r.get("id"),
+                    conversation_id,
+                    seq_id: r.get("seq_id"),
+                    client_msg_id,
+                    sender_id,
+                    sender_name,
+                    kind: MessageKind::from_db_str(&r.get::<String, _>("kind")),
+                    body: body.to_string(),
+                    reply_to_id: r.get("reply_to_id"),
+                    is_urgent: r.get("is_urgent"),
+                    recalled_at: r.get("recalled_at"),
+                    created_at: r.get("created_at"),
+                });
+            }
+
+            let is_e2ee: bool = sqlx::query_scalar(
+                "SELECT is_e2ee FROM conversations WHERE id = $1 FOR UPDATE",
+            )
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("lookup conversation e2ee flag failed: {e}")))?
+            .unwrap_or(false);
+            let normalized: Option<String> = if is_e2ee {
+                None
+            } else {
+                Some(normalize_vietnamese(body))
+            };
 
             let seq_id: i64 = sqlx::query_scalar(
                 "UPDATE conversations SET last_seq_id = last_seq_id + 1, updated_at = NOW() WHERE id = $1 RETURNING last_seq_id",
@@ -730,7 +785,6 @@ async fn persist_and_fanout_message(
                                       body_ciphertext, body_nonce, key_version, search_normalized,
                                       reply_to_id, is_urgent, created_at)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-                ON CONFLICT (sender_id, client_msg_id) DO NOTHING
                 "#,
             )
             .bind(msg_id)
@@ -742,7 +796,7 @@ async fn persist_and_fanout_message(
             .bind(&encrypted.ciphertext)
             .bind(&encrypted.nonce)
             .bind(encrypted.key_version as i16)
-            .bind(&normalized)
+            .bind(normalized.as_deref())
             .bind(reply_to_id)
             .bind(is_urgent)
             .bind(now)
@@ -811,11 +865,211 @@ pub async fn get_messages(
     Path(conversation_id): Path<Uuid>,
     Query(query): Query<MessagesQuery>,
 ) -> Result<Json<Vec<SyncMessageItem>>, AppError> {
-    let after_seq = query.after_seq_id.unwrap_or(0);
     let limit = query.limit.unwrap_or(50).clamp(1, 200) as usize;
-
+    if let Some(before_seq) = query.before_seq_id {
+        let items =
+            fetch_messages_before_inner(&state, claims.sub, conversation_id, before_seq, limit)
+                .await?;
+        return Ok(Json(items));
+    }
+    let after_seq = query.after_seq_id.unwrap_or(0);
     let items = fetch_messages_inner(&state, claims.sub, conversation_id, after_seq, limit).await?;
     Ok(Json(items))
+}
+
+async fn fetch_messages_before_inner(
+    state: &AppState,
+    user_id: Uuid,
+    conversation_id: Uuid,
+    before_seq: i64,
+    limit: usize,
+) -> Result<Vec<SyncMessageItem>, AppError> {
+    match &state.store {
+        DataStore::Memory(mem) => {
+            mem.get_messages_before(
+                &state.security.envelope,
+                user_id,
+                conversation_id,
+                before_seq,
+                limit,
+            )
+            .await
+        }
+        DataStore::Postgres(pool) => {
+            assert_conversation_member(&state.store, conversation_id, user_id).await?;
+            let rows = sqlx::query(
+                r#"
+                SELECT m.id, m.conversation_id, m.seq_id, m.client_msg_id, m.sender_id,
+                       u.full_name AS sender_name, m.kind, m.body_ciphertext, m.body_nonce,
+                       m.key_version, m.reply_to_id, m.is_urgent, m.recalled_at, m.created_at
+                FROM messages m
+                INNER JOIN users u ON u.id = m.sender_id
+                WHERE m.conversation_id = $1 AND m.seq_id < $2
+                ORDER BY m.seq_id DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(conversation_id)
+            .bind(before_seq)
+            .bind(limit as i64)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("fetch older messages failed: {e}")))?;
+
+            let mut items = Vec::with_capacity(rows.len());
+            for r in rows.into_iter().rev() {
+                let recalled_at: Option<chrono::DateTime<Utc>> = r.get("recalled_at");
+                let body = if recalled_at.is_some() {
+                    String::new()
+                } else {
+                    let payload = EnvelopePayload {
+                        key_version: r.get::<i16, _>("key_version") as u16,
+                        nonce: r.get("body_nonce"),
+                        ciphertext: r.get("body_ciphertext"),
+                    };
+                    let plaintext = state.security.envelope.decrypt(&payload)?;
+                    String::from_utf8(plaintext)
+                        .map_err(|_| AppError::Internal("corrupted message utf8".to_string()))?
+                };
+                items.push(SyncMessageItem {
+                    id: r.get("id"),
+                    conversation_id: r.get("conversation_id"),
+                    seq_id: r.get("seq_id"),
+                    client_msg_id: r.get("client_msg_id"),
+                    sender_id: r.get("sender_id"),
+                    sender_name: r.get("sender_name"),
+                    kind: MessageKind::from_db_str(&r.get::<String, _>("kind")),
+                    body,
+                    reply_to_id: r.get("reply_to_id"),
+                    is_urgent: r.get("is_urgent"),
+                    recalled_at,
+                    created_at: r.get("created_at"),
+                });
+            }
+            Ok(items)
+        }
+    }
+}
+
+pub async fn ack_urgent_message(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    Path((conversation_id, message_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<shared_protocol::messaging::UrgentMessageAckDto>, AppError> {
+    let (dto, members) = match &state.store {
+        DataStore::Memory(mem) => {
+            mem.ack_urgent_message(claims.sub, conversation_id, message_id)
+                .await?
+        }
+        DataStore::Postgres(pool) => {
+            assert_conversation_member(&state.store, conversation_id, claims.sub).await?;
+            let exists: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM messages WHERE id = $1 AND conversation_id = $2",
+            )
+            .bind(message_id)
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("lookup message for ack failed: {e}")))?;
+            if exists.is_none() {
+                return Err(AppError::NotFound(
+                    "Message not found in this conversation".to_string(),
+                ));
+            }
+            let acked_at: chrono::DateTime<Utc> = sqlx::query_scalar(
+                r#"
+                INSERT INTO message_acks (message_id, user_id, acked_at)
+                VALUES ($1, $2, NOW())
+                ON CONFLICT (message_id, user_id) DO UPDATE SET acked_at = message_acks.acked_at
+                RETURNING acked_at
+                "#,
+            )
+            .bind(message_id)
+            .bind(claims.sub)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("insert urgent ack failed: {e}")))?;
+            let full_name: String =
+                sqlx::query_scalar("SELECT full_name FROM users WHERE id = $1")
+                    .bind(claims.sub)
+                    .fetch_optional(pool)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "Nhân viên".to_string());
+            let members: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
+            )
+            .bind(conversation_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("fetch members failed: {e}")))?;
+            (
+                shared_protocol::messaging::UrgentMessageAckDto {
+                    message_id,
+                    user_id: claims.sub,
+                    full_name,
+                    acked_at,
+                },
+                members,
+            )
+        }
+    };
+
+    state
+        .hub
+        .send_to_users(
+            &members,
+            &ServerWsEvent::UrgentMessageAcked {
+                conversation_id,
+                message_id: dto.message_id,
+                user_id: dto.user_id,
+                full_name: dto.full_name.clone(),
+                acked_at: dto.acked_at,
+            },
+        )
+        .await;
+
+    Ok(Json(dto))
+}
+
+pub async fn list_urgent_message_acks(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    Path((conversation_id, message_id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Vec<shared_protocol::messaging::UrgentMessageAckDto>>, AppError> {
+    match &state.store {
+        DataStore::Memory(mem) => Ok(Json(
+            mem.list_urgent_message_acks(claims.sub, conversation_id, message_id)
+                .await?,
+        )),
+        DataStore::Postgres(pool) => {
+            assert_conversation_member(&state.store, conversation_id, claims.sub).await?;
+            let rows = sqlx::query(
+                r#"
+                SELECT ma.message_id, ma.user_id, u.full_name, ma.acked_at
+                FROM message_acks ma
+                INNER JOIN users u ON u.id = ma.user_id
+                WHERE ma.message_id = $1
+                ORDER BY ma.acked_at ASC
+                "#,
+            )
+            .bind(message_id)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("list urgent acks failed: {e}")))?;
+            Ok(Json(
+                rows.into_iter()
+                    .map(|r| shared_protocol::messaging::UrgentMessageAckDto {
+                        message_id: r.get("message_id"),
+                        user_id: r.get("user_id"),
+                        full_name: r.get("full_name"),
+                        acked_at: r.get("acked_at"),
+                    })
+                    .collect(),
+            ))
+        }
+    }
 }
 
 async fn fetch_messages_inner(
@@ -1015,6 +1269,20 @@ pub async fn toggle_reaction(
                 .await?
         }
         DataStore::Postgres(pool) => {
+            assert_conversation_member(&state.store, conversation_id, claims.sub).await?;
+            let msg_in_conv: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM messages WHERE id = $1 AND conversation_id = $2",
+            )
+            .bind(message_id)
+            .bind(conversation_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("check message conversation failed: {e}")))?;
+            if msg_in_conv.is_none() {
+                return Err(AppError::NotFound(
+                    "Message not found in this conversation".to_string(),
+                ));
+            }
             let exists: Option<i32> = sqlx::query_scalar(
                 "SELECT 1 FROM message_reactions WHERE message_id = $1 AND user_id = $2 AND reaction = $3",
             )
@@ -1161,7 +1429,10 @@ pub async fn ws_handler(
 ) -> Result<impl IntoResponse, AppError> {
     let claims = match extract_bearer_claims(&headers, &state.security.tokens) {
         Ok(c) => c,
-        Err(_) => {
+        Err(bearer_err) => {
+            if state.config.is_production {
+                return Err(bearer_err);
+            }
             let token = query
                 .token
                 .as_deref()
@@ -1169,20 +1440,34 @@ pub async fn ws_handler(
             state.security.tokens.verify_access_token(token)?
         }
     };
+    if state
+        .infra
+        .is_token_revoked(claims.sub, claims.dev, claims.iat)
+        .await
+    {
+        return Err(AppError::Unauthorized("Session revoked".to_string()));
+    }
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, claims)))
 }
 
 async fn handle_socket(socket: WebSocket, state: AppState, claims: AccessTokenClaims) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let preferred_presence = resolve_user_access(&state, claims.sub)
-        .await
+    let access = resolve_user_access(&state, claims.sub).await.ok();
+    let preferred_presence = access
+        .as_ref()
         .map(|a| a.presence_preference)
         .unwrap_or(PresenceStatus::Online);
-    let (mut hub_rx, became_online, effective_presence) = state
+    let meta = if let Some(ref a) = access {
+        let all_depts = load_all_departments_cached(&state).await;
+        Some(build_connected_user_meta(a, &all_depts))
+    } else {
+        None
+    };
+    let (conn_id, mut hub_rx, became_online, effective_presence) = state
         .hub
-        .register(claims.sub, claims.dev, preferred_presence)
+        .register_with_meta(claims.sub, claims.dev, preferred_presence, meta)
         .await;
-    tracing::info!(user_id = %claims.sub, device_id = %claims.dev, "websocket connected");
+    tracing::info!(user_id = %claims.sub, device_id = %claims.dev, %conn_id, "websocket connected");
 
     // Send visibility-filtered snapshot immediately on connect
     let snapshot = build_presence_snapshot_for_viewer(&state, claims.sub).await;
@@ -1301,9 +1586,36 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: AccessTokenCl
                         conversation_id,
                         is_typing,
                     }) => {
-                        if let DataStore::Memory(mem) = &state.store
-                            && let Some(members) = mem.conversation_members(conversation_id).await
+                        if let Err(err) =
+                            assert_conversation_member(&state.store, conversation_id, claims.sub)
+                                .await
                         {
+                            state
+                                .hub
+                                .send_to_user(
+                                    claims.sub,
+                                    &ServerWsEvent::Error {
+                                        code: "forbidden".to_string(),
+                                        message: err.to_string(),
+                                    },
+                                )
+                                .await;
+                            continue;
+                        }
+                        let members: Vec<Uuid> = match &state.store {
+                            DataStore::Memory(mem) => mem
+                                .conversation_members(conversation_id)
+                                .await
+                                .unwrap_or_default(),
+                            DataStore::Postgres(pool) => sqlx::query_scalar(
+                                "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
+                            )
+                            .bind(conversation_id)
+                            .fetch_all(pool)
+                            .await
+                            .unwrap_or_default(),
+                        };
+                        if !members.is_empty() {
                             state
                                 .hub
                                 .send_to_users(
@@ -1323,6 +1635,22 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: AccessTokenCl
                         media_type,
                         signal,
                     }) => {
+                        if let Err(err) =
+                            assert_conversation_member(&state.store, conversation_id, claims.sub)
+                                .await
+                        {
+                            state
+                                .hub
+                                .send_to_user(
+                                    claims.sub,
+                                    &ServerWsEvent::Error {
+                                        code: "forbidden".to_string(),
+                                        message: err.to_string(),
+                                    },
+                                )
+                                .await;
+                            continue;
+                        }
                         let (members, caller_name) = match &state.store {
                             DataStore::Memory(mem) => {
                                 mem.apply_call_signal_status(conversation_id, signal).await;
@@ -1418,15 +1746,54 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: AccessTokenCl
                         conversation_id,
                         last_read_seq_id,
                     }) => {
-                        if let DataStore::Postgres(pool) = &state.store {
-                            let _ = sqlx::query(
-                                "UPDATE conversation_members SET last_read_seq_id = GREATEST(last_read_seq_id, $1) WHERE conversation_id = $2 AND user_id = $3",
-                            )
-                            .bind(last_read_seq_id)
-                            .bind(conversation_id)
-                            .bind(claims.sub)
-                            .execute(pool)
-                            .await;
+                        if assert_conversation_member(&state.store, conversation_id, claims.sub)
+                            .await
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        let members: Vec<Uuid> = match &state.store {
+                            DataStore::Memory(mem) => {
+                                mem.mark_conversation_read(
+                                    conversation_id,
+                                    claims.sub,
+                                    last_read_seq_id,
+                                )
+                                .await;
+                                mem.conversation_members(conversation_id)
+                                    .await
+                                    .unwrap_or_default()
+                            }
+                            DataStore::Postgres(pool) => {
+                                let _ = sqlx::query(
+                                    "UPDATE conversation_members SET last_read_seq_id = GREATEST(last_read_seq_id, $1) WHERE conversation_id = $2 AND user_id = $3",
+                                )
+                                .bind(last_read_seq_id)
+                                .bind(conversation_id)
+                                .bind(claims.sub)
+                                .execute(pool)
+                                .await;
+                                sqlx::query_scalar(
+                                    "SELECT user_id FROM conversation_members WHERE conversation_id = $1",
+                                )
+                                .bind(conversation_id)
+                                .fetch_all(pool)
+                                .await
+                                .unwrap_or_default()
+                            }
+                        };
+                        if !members.is_empty() {
+                            state
+                                .hub
+                                .send_to_users(
+                                    &members,
+                                    &ServerWsEvent::ReadReceipt {
+                                        conversation_id,
+                                        user_id: claims.sub,
+                                        last_read_seq_id,
+                                    },
+                                )
+                                .await;
                         }
                     }
                     Err(e) => {
@@ -1449,9 +1816,9 @@ async fn handle_socket(socket: WebSocket, state: AppState, claims: AccessTokenCl
     }
 
     send_task.abort();
-    let went_offline = state.hub.unregister(claims.sub, claims.dev).await;
+    let went_offline = state.hub.unregister(claims.sub, conn_id).await;
     if went_offline {
         notify_visible_users_about_presence(&state, claims.sub, PresenceStatus::Offline).await;
     }
-    tracing::info!(user_id = %claims.sub, "websocket disconnected");
+    tracing::info!(user_id = %claims.sub, %conn_id, "websocket disconnected");
 }

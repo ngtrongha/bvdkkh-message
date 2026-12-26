@@ -2,7 +2,7 @@ use crate::error::AppError;
 use crate::modules::access::{load_all_departments, resolve_user_access};
 use crate::modules::audit::{record_audit_event, record_security_event};
 use shared_protocol::auth::{AuditOutcome, AuditSeverity};
-use crate::security::{RequireAuth, hash_password, sha256_hex, verify_password};
+use crate::security::{RequireAuth, hash_password_async, sha256_hex, verify_password_async};
 use crate::state::AppState;
 use crate::store::DataStore;
 use axum::{Json, extract::State};
@@ -236,7 +236,7 @@ pub async fn login(
                     "Account requires activation first".to_string(),
                 ));
             };
-            if !verify_password(&req.password, &hash)? {
+            if !verify_password_async(req.password.clone(), hash).await? {
                 let _ = record_security_event(
                     &state.store,
                     Some(user_id),
@@ -307,6 +307,10 @@ pub async fn login(
     };
 
     state.infra.reset_auth_rate_limit(&rl_key).await;
+    state
+        .infra
+        .clear_device_revoked(auth.user_id, req.device.device_id)
+        .await;
 
     let _ = record_audit_event(
         &state.store,
@@ -348,7 +352,7 @@ pub async fn activate(
         .await;
         return Err(err);
     }
-    let new_password_hash = hash_password(&req.new_password)?;
+    let new_password_hash = hash_password_async(req.new_password.clone()).await?;
 
     let auth = match &state.store {
         DataStore::Memory(mem) => {
@@ -524,6 +528,10 @@ pub async fn activate(
     };
 
     state.infra.reset_auth_rate_limit(&rl_key).await;
+    state
+        .infra
+        .clear_device_revoked(auth.user_id, req.device.device_id)
+        .await;
 
     let _ = record_audit_event(
         &state.store,
@@ -581,6 +589,10 @@ pub async fn refresh(
                     )
                     .await;
                     state
+                        .infra
+                        .mark_user_revoked(uid, state.security.tokens.ttl_seconds().max(60) as u64)
+                        .await;
+                    state
                         .hub
                         .force_logout_user(uid, "refresh_token_reuse_detected")
                         .await;
@@ -603,6 +615,10 @@ pub async fn refresh(
         },
         DataStore::Postgres(pool) => {
             let presented_hash = sha256_hex(req.refresh_token.trim().as_bytes());
+            let mut tx = pool
+                .begin()
+                .await
+                .map_err(|e| AppError::Internal(format!("begin refresh tx failed: {e}")))?;
             let row = sqlx::query(
                 r#"
                 SELECT d.user_id, d.refresh_token_hash, d.token_family_id, d.revoked_at,
@@ -612,11 +628,12 @@ pub async fn refresh(
                 WHERE d.device_id = $1
                 ORDER BY (d.refresh_token_hash = $2) DESC, (d.revoked_at IS NULL) DESC, d.last_seen_at DESC
                 LIMIT 1
+                FOR UPDATE OF d
                 "#,
             )
             .bind(req.device_id)
             .bind(&presented_hash)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| AppError::Internal(format!("refresh lookup failed: {e}")))?;
 
@@ -647,8 +664,9 @@ pub async fn refresh(
                 )
                 .bind(user_id)
                 .bind(family_id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await;
+                let _ = tx.commit().await;
                 let _ = record_security_event(
                     &state.store,
                     Some(user_id),
@@ -661,6 +679,10 @@ pub async fn refresh(
                     serde_json::json!({ "family_id": family_id }),
                 )
                 .await;
+                state
+                    .infra
+                    .mark_user_revoked(user_id, state.security.tokens.ttl_seconds().max(60) as u64)
+                    .await;
                 state
                     .hub
                     .force_logout_user(user_id, "refresh_token_reuse_detected")
@@ -681,9 +703,12 @@ pub async fn refresh(
             .bind(&new_hash)
             .bind(user_id)
             .bind(req.device_id)
-            .execute(pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| AppError::Internal(format!("rotate refresh failed: {e}")))?;
+            tx.commit()
+                .await
+                .map_err(|e| AppError::Internal(format!("commit refresh failed: {e}")))?;
 
             let employee_code: String = row.get("employee_code");
             let _full_name: String = row.get("full_name");
@@ -727,6 +752,15 @@ pub async fn logout(
             .map_err(|e| AppError::Internal(format!("logout revoke failed: {e}")))?;
         }
     }
+
+    state
+        .infra
+        .mark_device_revoked(
+            claims.sub,
+            claims.dev,
+            state.security.tokens.ttl_seconds().max(60) as u64,
+        )
+        .await;
 
     let _ = record_audit_event(
         &state.store,

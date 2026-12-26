@@ -1226,3 +1226,87 @@ pub async fn document_to_attachment(
         scan_status: doc.scan_status,
     }))
 }
+
+/// Streams a personal document directly from MinIO (or memory fallback) without Base64 overhead.
+pub async fn stream_document(
+    State(state): State<AppState>,
+    RequireAuth(claims): RequireAuth,
+    Path(doc_id): Path<Uuid>,
+) -> Result<axum::response::Response, AppError> {
+    use axum::body::Body;
+    use axum::http::{HeaderValue, StatusCode, header};
+    use axum::response::Response;
+
+    let (doc, object_key, mem_bytes) = match &state.store {
+        DataStore::Memory(mem) => {
+            mem.get_personal_document_for_download(claims.sub, doc_id)
+                .await?
+        }
+        DataStore::Postgres(pool) => {
+            let row = sqlx::query(
+                r#"
+                SELECT id, folder_id, name, mime_type, size_bytes, sha256,
+                       object_key, scan_status, source_attachment_id, created_at, updated_at
+                FROM personal_documents
+                WHERE id = $1 AND owner_id = $2
+                "#,
+            )
+            .bind(doc_id)
+            .bind(claims.sub)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("lookup document failed: {e}")))?
+            .ok_or_else(|| AppError::NotFound("Document not found".to_string()))?;
+
+            let obj_key: String = row.get("object_key");
+            (document_from_row(&row), obj_key, None)
+        }
+    };
+
+    if doc.scan_status == "infected" {
+        return Err(AppError::Forbidden(
+            "This file was flagged as infected and cannot be downloaded".to_string(),
+        ));
+    }
+
+    let safe_name = sanitize_object_filename(&doc.name);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&doc.mime_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+                .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+        )
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        )
+        .header(
+            header::ETAG,
+            HeaderValue::from_str(&format!("\"{}\"", doc.sha256))
+                .unwrap_or_else(|_| HeaderValue::from_static("\"doc\"")),
+        );
+
+    if let Some(minio) = &state.infra.minio
+        && let Some((_m, len, resp)) = minio.get_object_stream(&object_key).await?
+    {
+        if let Some(cl) = len {
+            builder = builder.header(header::CONTENT_LENGTH, cl.to_string());
+        }
+        return builder
+            .body(crate::infra::minio::response_to_stream_body(resp))
+            .map_err(|e| AppError::Internal(format!("build document stream failed: {e}")));
+    }
+
+    let bytes = mem_bytes
+        .ok_or_else(|| AppError::NotFound("Document content not available".to_string()))?;
+    builder = builder.header(header::CONTENT_LENGTH, bytes.len().to_string());
+    builder
+        .body(Body::from(bytes))
+        .map_err(|e| AppError::Internal(format!("build document response failed: {e}")))
+}

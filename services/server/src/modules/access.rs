@@ -494,6 +494,36 @@ pub async fn get_user_department_id(state: &AppState, user_id: Uuid) -> Option<U
     }
 }
 
+pub async fn assert_conversation_member(
+    store: &DataStore,
+    conversation_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), AppError> {
+    let is_member = match store {
+        DataStore::Memory(mem) => mem
+            .conversation_members(conversation_id)
+            .await
+            .is_some_and(|members| members.contains(&user_id)),
+        DataStore::Postgres(pool) => {
+            let found: Option<i32> = sqlx::query_scalar(
+                "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2",
+            )
+            .bind(conversation_id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("membership check failed: {e}")))?;
+            found.is_some()
+        }
+    };
+    if !is_member {
+        return Err(AppError::Forbidden(
+            "Not a member of this conversation".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn shares_conversation(state: &AppState, user_a: Uuid, user_b: Uuid) -> bool {
     match &state.store {
         DataStore::Memory(mem) => mem.shares_conversation(user_a, user_b).await,
@@ -520,28 +550,71 @@ pub async fn shares_conversation(state: &AppState, user_a: Uuid, user_b: Uuid) -
     }
 }
 
+pub fn build_connected_user_meta(
+    access: &EffectiveUserAccess,
+    all_departments: &[DepartmentDto],
+) -> crate::realtime::ConnectedUserMeta {
+    let visible = compute_visible_department_ids(access, all_departments);
+    let is_all_hospital = visible.is_none();
+    crate::realtime::ConnectedUserMeta {
+        department_id: access.department_id,
+        is_all_hospital,
+        effective_scope: access.effective_scope,
+        visible_departments: visible.unwrap_or_default(),
+    }
+}
+
+pub async fn load_all_departments_cached(state: &AppState) -> Vec<DepartmentDto> {
+    if let Some(cached) = state.hub.get_cached_departments().await {
+        return cached;
+    }
+    let loaded = load_all_departments(state).await.unwrap_or_default();
+    if !loaded.is_empty() {
+        state.hub.set_cached_departments(loaded.clone()).await;
+    }
+    loaded
+}
+
+pub async fn refresh_connected_users_meta(state: &AppState) {
+    let all_departments = load_all_departments(state).await.unwrap_or_default();
+    state.hub.set_cached_departments(all_departments.clone()).await;
+    let connected = state.hub.connected_user_ids().await;
+    for uid in connected {
+        if let Ok(access) = resolve_user_access(state, uid).await {
+            let meta = build_connected_user_meta(&access, &all_departments);
+            state.hub.update_user_meta(uid, meta).await;
+        }
+    }
+}
+
 pub async fn notify_visible_users_about_presence(
     state: &AppState,
     subject_user_id: Uuid,
     presence: PresenceStatus,
 ) {
-    let Some(subject_dept_id) = get_user_department_id(state, subject_user_id).await else {
-        return;
+    let snapshot = state.hub.connected_users_snapshot().await;
+    let subject_dept_id = snapshot
+        .iter()
+        .find(|(uid, _, _)| *uid == subject_user_id)
+        .and_then(|(_, _, meta)| meta.as_ref().map(|m| m.department_id));
+    let subject_dept_id = match subject_dept_id {
+        Some(id) => id,
+        None => match get_user_department_id(state, subject_user_id).await {
+            Some(id) => id,
+            None => return,
+        },
     };
-    let all_departments = load_all_departments(state).await.unwrap_or_default();
-    let connected = state.hub.connected_user_ids().await;
-    let mut targets = Vec::new();
 
-    for viewer_id in connected {
+    let mut targets = Vec::with_capacity(snapshot.len());
+    for (viewer_id, _, viewer_meta) in snapshot {
         if viewer_id == subject_user_id {
             targets.push(viewer_id);
             continue;
         }
-        if let Ok(viewer_access) = resolve_user_access(state, viewer_id).await {
-            let visible_depts = compute_visible_department_ids(&viewer_access, &all_departments);
-            if can_see_user(&viewer_access, subject_user_id, subject_dept_id, &visible_depts) {
-                targets.push(viewer_id);
-            }
+        if let Some(meta) = viewer_meta
+            && meta.can_see(viewer_id, subject_user_id, subject_dept_id)
+        {
+            targets.push(viewer_id);
         }
     }
 
@@ -566,12 +639,15 @@ pub async fn build_presence_snapshot_for_viewer(
     let Ok(viewer_access) = resolve_user_access(state, viewer_id).await else {
         return Vec::new();
     };
-    let all_departments = load_all_departments(state).await.unwrap_or_default();
+    let all_departments = load_all_departments_cached(state).await;
     let visible_depts = compute_visible_department_ids(&viewer_access, &all_departments);
-    let online_list = state.hub.online_presences().await;
+    let snapshot = state.hub.connected_users_snapshot().await;
     let mut statuses = Vec::new();
 
-    for (uid, presence) in online_list {
+    for (uid, presence, target_meta) in snapshot {
+        if presence == PresenceStatus::Offline {
+            continue;
+        }
         if uid == viewer_id {
             statuses.push(UserPresenceItem {
                 user_id: uid,
@@ -579,8 +655,12 @@ pub async fn build_presence_snapshot_for_viewer(
             });
             continue;
         }
-        if let Some(target_dept_id) = get_user_department_id(state, uid).await
-            && can_see_user(&viewer_access, uid, target_dept_id, &visible_depts)
+        let target_dept_id = match target_meta {
+            Some(m) => Some(m.department_id),
+            None => get_user_department_id(state, uid).await,
+        };
+        if let Some(dept_id) = target_dept_id
+            && can_see_user(&viewer_access, uid, dept_id, &visible_depts)
         {
             statuses.push(UserPresenceItem {
                 user_id: uid,
@@ -591,6 +671,46 @@ pub async fn build_presence_snapshot_for_viewer(
     statuses
 }
 
+async fn users_sharing_conversation_batch(
+    state: &AppState,
+    subject_user_id: Uuid,
+    candidates: &[Uuid],
+) -> HashSet<Uuid> {
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    match &state.store {
+        DataStore::Memory(mem) => {
+            let mut out = HashSet::new();
+            for &cid in candidates {
+                if mem.shares_conversation(subject_user_id, cid).await {
+                    out.insert(cid);
+                }
+            }
+            out
+        }
+        DataStore::Postgres(pool) => {
+            let rows: Vec<Uuid> = sqlx::query_scalar(
+                r#"
+                SELECT DISTINCT m2.user_id
+                FROM conversation_members m1
+                INNER JOIN conversation_members m2 ON m2.conversation_id = m1.conversation_id
+                INNER JOIN conversations c ON c.id = m1.conversation_id
+                WHERE m1.user_id = $1
+                  AND m2.user_id = ANY($2)
+                  AND NOT (c.type = 'department' AND COALESCE(c.title, '') = 'Thông báo toàn viện')
+                "#,
+            )
+            .bind(subject_user_id)
+            .bind(candidates)
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+            rows.into_iter().collect()
+        }
+    }
+}
+
 pub async fn notify_users_about_avatar(
     state: &AppState,
     subject_user_id: Uuid,
@@ -599,26 +719,28 @@ pub async fn notify_users_about_avatar(
     let Some(subject_dept_id) = get_user_department_id(state, subject_user_id).await else {
         return;
     };
-    let all_departments = load_all_departments(state).await.unwrap_or_default();
-    let connected = state.hub.connected_user_ids().await;
+    let snapshot = state.hub.connected_users_snapshot().await;
     let mut targets = Vec::new();
+    let mut need_shared_check = Vec::new();
 
-    for viewer_id in connected {
+    for (viewer_id, _, viewer_meta) in snapshot {
         if viewer_id == subject_user_id {
             targets.push(viewer_id);
             continue;
         }
-        let mut allowed = false;
-        if let Ok(viewer_access) = resolve_user_access(state, viewer_id).await {
-            let visible_depts = compute_visible_department_ids(&viewer_access, &all_departments);
-            allowed = can_see_user(&viewer_access, subject_user_id, subject_dept_id, &visible_depts);
-        }
-        if !allowed {
-            allowed = shares_conversation(state, viewer_id, subject_user_id).await;
-        }
-        if allowed {
+        let allowed_by_scope = viewer_meta
+            .as_ref()
+            .is_some_and(|m| m.can_see(viewer_id, subject_user_id, subject_dept_id));
+        if allowed_by_scope {
             targets.push(viewer_id);
+        } else {
+            need_shared_check.push(viewer_id);
         }
+    }
+
+    if !need_shared_check.is_empty() {
+        let shared = users_sharing_conversation_batch(state, subject_user_id, &need_shared_check).await;
+        targets.extend(shared);
     }
 
     if !targets.is_empty() {

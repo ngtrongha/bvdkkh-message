@@ -1,6 +1,8 @@
 # BVDKKH Hospital Internal Messaging & Calling — Air-Gapped Linux Docker Stack
 # All secrets must be supplied via deploy/.env (copy from deploy/.env.example).
 
+name: bvdkkh-chat
+
 x-logging: &default-logging
   driver: json-file
   options:
@@ -24,9 +26,10 @@ volumes:
 
 services:
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.9.1-alpine
     container_name: bvdkkh-caddy
     restart: unless-stopped
+    mem_limit: 256m
     logging: *default-logging
     ports:
       - "443:443"
@@ -53,6 +56,7 @@ services:
     image: bvdkkh/hospital-chat-server:0.1.0
     container_name: bvdkkh-server
     restart: unless-stopped
+    mem_limit: 1536m
     logging: *default-logging
     environment:
       APP_ENV: production
@@ -63,8 +67,12 @@ services:
       LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-30}
       LOG_MAX_FILE_MB: ${LOG_MAX_FILE_MB:-50}
       DATABASE_URL: postgres://${POSTGRES_USER:-bvdkkh}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-bvdkkh_chat}
+      DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-50}
+      GC_INTERVAL_SECONDS: ${GC_INTERVAL_SECONDS:-3600}
       VALKEY_URL: redis://:${VALKEY_PASSWORD:?VALKEY_PASSWORD is required}@valkey:6379/0
       ENVELOPE_MASTER_KEY_HEX: ${ENVELOPE_MASTER_KEY_HEX:?ENVELOPE_MASTER_KEY_HEX is required}
+      ENVELOPE_KEY_VERSION: ${ENVELOPE_KEY_VERSION:-1}
+      ENVELOPE_PREVIOUS_KEYS: ${ENVELOPE_PREVIOUS_KEYS:-}
       JWT_ED25519_PRIVATE_KEY_B64: ${JWT_ED25519_PRIVATE_KEY_B64:?JWT_ED25519_PRIVATE_KEY_B64 is required}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       ACCESS_TOKEN_TTL_SECONDS: ${ACCESS_TOKEN_TTL_SECONDS:-900}
@@ -100,9 +108,11 @@ services:
       - hospital_internal
 
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.4-alpine
     container_name: bvdkkh-postgres
     restart: unless-stopped
+    mem_limit: 2g
+    command: ["postgres", "-c", "max_connections=200", "-c", "shared_buffers=512MB", "-c", "effective_cache_size=1536MB", "-c", "work_mem=8MB", "-c", "maintenance_work_mem=128MB"]
     logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-bvdkkh}
@@ -119,9 +129,10 @@ services:
       - hospital_internal
 
   valkey:
-    image: valkey/valkey:8-alpine
+    image: valkey/valkey:8.0.2-alpine
     container_name: bvdkkh-valkey
     restart: unless-stopped
+    mem_limit: 512m
     logging: *default-logging
     command: ["valkey-server", "--appendonly", "yes", "--requirepass", "${VALKEY_PASSWORD:?VALKEY_PASSWORD is required}"]
     volumes:
@@ -135,9 +146,10 @@ services:
       - hospital_internal
 
   minio:
-    image: pgsty/minio:latest
+    image: pgsty/minio:RELEASE.2025-02-18T16-25-55Z
     container_name: bvdkkh-minio
     restart: unless-stopped
+    mem_limit: 1g
     logging: *default-logging
     command: ["server", "/data", "--console-address", ":9001"]
     environment:
@@ -154,9 +166,10 @@ services:
       - hospital_internal
 
   livekit:
-    image: livekit/livekit-server:latest
+    image: livekit/livekit-server:v1.8.4
     container_name: bvdkkh-livekit
     restart: unless-stopped
+    mem_limit: 1g
     logging: *default-logging
     command: ["--config", "/etc/livekit.yaml"]
     volumes:
@@ -170,20 +183,27 @@ services:
       - hospital_internal
 
   coturn:
-    image: coturn/coturn:latest
+    image: coturn/coturn:4.6.3-r0-alpine
     container_name: bvdkkh-coturn
     restart: unless-stopped
+    mem_limit: 256m
     logging: *default-logging
     network_mode: host
     volumes:
       - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
-    command: ["-c", "/etc/coturn/turnserver.conf", "--static-auth-secret=${TURN_SHARED_SECRET:?TURN_SHARED_SECRET is required}"]
+    command:
+      - -c
+      - /etc/coturn/turnserver.conf
+      - --static-auth-secret=${TURN_SHARED_SECRET:?TURN_SHARED_SECRET is required}
+      - --listening-ip=${HOSPITAL_LAN_IP:-0.0.0.0}
+      - --relay-ip=${HOSPITAL_LAN_IP:-0.0.0.0}
 
   clamav:
     profiles: ["clamav"]
-    image: clamav/clamav:latest
+    image: clamav/clamav:1.4.2
     container_name: bvdkkh-clamav
     restart: unless-stopped
+    mem_limit: 2g
     logging: *default-logging
     environment:
       # Air-gapped: update .cvd signature files offline via IT scripts instead of freshclam internet pulls

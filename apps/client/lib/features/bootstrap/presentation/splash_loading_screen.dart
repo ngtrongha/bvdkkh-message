@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/config/app_build_info.dart';
+import '../../../core/services/app_storage_paths.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/widgets/hospital_brand_widgets.dart';
 import '../../../data/local/db/app_database.dart';
@@ -253,8 +254,12 @@ class _HospitalBootstrapAppState extends State<HospitalBootstrapApp> {
     // Stage 4: Local Drift SQLite + FTS5 warm-up
     steps[3] = steps[3].copyWith(state: BootstrapStepState.running);
     onProgress(0.72, steps, 'Đang khởi tạo cơ sở dữ liệu SQLite & FTS5...');
-    final dbFactory = widget.openDatabase ?? openHospitalDatabase;
-    final database = dbFactory();
+    final dbKey = widget.openDatabase == null && !isInMemoryPrefs
+        ? await AppPreferences.loadOrCreateDatabaseKey()
+        : null;
+    final database = widget.openDatabase != null
+        ? widget.openDatabase!()
+        : openHospitalDatabase(encryptionKey: dbKey);
     try {
       final cachedCount =
           (await database.select(database.localConversations).get()).length;
@@ -272,6 +277,7 @@ class _HospitalBootstrapAppState extends State<HospitalBootstrapApp> {
       );
     }
     onProgress(0.84, steps, 'Đang kiểm tra kết nối máy chủ nội bộ LAN...');
+    unawaited(AppStoragePaths.pruneOldCacheFiles());
     await _pauseStep();
 
     // Stage 5: Internal LAN health check

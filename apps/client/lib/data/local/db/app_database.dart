@@ -96,9 +96,12 @@ class LocalOutboxQueue extends Table {
   ],
 )
 class AppDatabase extends _$AppDatabase {
-  AppDatabase(super.e);
+  AppDatabase(super.e, {bool isDiskBacked = true})
+      : _isDiskBacked = isDiskBacked;
 
-  AppDatabase.forTesting(super.e);
+  AppDatabase.forTesting(super.e) : _isDiskBacked = false;
+
+  final bool _isDiskBacked;
 
   @override
   int get schemaVersion => 3;
@@ -311,8 +314,8 @@ class AppDatabase extends _$AppDatabase {
     });
   }
 
-  Future<void> wipeAllForShiftLogout() {
-    return transaction(() async {
+  Future<void> wipeAllForShiftLogout() async {
+    await transaction(() async {
       await delete(localOutboxQueue).go();
       await delete(localMessages).go();
       await delete(localConversations).go();
@@ -320,6 +323,15 @@ class AppDatabase extends _$AppDatabase {
       await delete(localDepartments).go();
       await customStatement('DELETE FROM messages_fts');
     });
+    // VACUUM cannot run inside a SQLite transaction; reclaim and zero freed pages on disk DBs.
+    if (_isDiskBacked) {
+      try {
+        await customStatement('VACUUM');
+      } catch (_) {}
+      try {
+        await customStatement('PRAGMA wal_checkpoint(TRUNCATE)');
+      } catch (_) {}
+    }
   }
 
   Future<void> upsertDepartments(List<LocalDepartmentsCompanion> items) {
@@ -470,6 +482,7 @@ class AppDatabase extends _$AppDatabase {
     required String previewText,
     required DateTime timestamp,
     required bool isUrgent,
+    bool incrementUnread = false,
   }) {
     return transaction(() async {
       final existing = await (select(
@@ -515,6 +528,9 @@ class AppDatabase extends _$AppDatabase {
               (existingConv.lastMessageAt == null ||
                   !timestamp.isBefore(existingConv.lastMessageAt!)));
       if (isNewer) {
+        final nextUnread = (existing == null && incrementUnread)
+            ? (existingConv?.unreadCount ?? 0) + 1
+            : (existingConv?.unreadCount ?? 0);
         await (update(
           localConversations,
         )..where((c) => c.id.equals(message.conversationId.value))).write(
@@ -524,7 +540,11 @@ class AppDatabase extends _$AppDatabase {
                 : const Value.absent(),
             lastMessagePreview: Value(previewText),
             lastMessageAt: Value(timestamp),
-            hasUrgentUnread: Value(isUrgent),
+            hasUrgentUnread: Value(
+              (existing == null && incrementUnread && isUrgent) ||
+                  (existingConv?.hasUrgentUnread ?? false),
+            ),
+            unreadCount: Value(nextUnread),
           ),
         );
       }
@@ -546,10 +566,12 @@ AppDatabase openHospitalDatabase({
         dbFile,
         setup: (db) {
           if (encryptionKey != null && encryptionKey.isNotEmpty) {
+            // shortcut: sqlite3_flutter_libs ignores PRAGMA key on Windows; upgrade to sqlite3 >= 3.x with sqlite3_multiple_ciphers when migrating drift.
             final escaped = encryptionKey.replaceAll("'", "''");
             db.execute("PRAGMA key = '$escaped';");
           }
           db.execute('PRAGMA journal_mode = WAL;');
+          db.execute('PRAGMA secure_delete = ON;');
           db.execute('PRAGMA foreign_keys = ON;');
         },
       );

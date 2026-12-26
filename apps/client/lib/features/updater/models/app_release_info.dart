@@ -58,6 +58,7 @@ final class AppReleaseInfo {
     required this.source,
     this.publishedAt,
     this.releaseNotes = '',
+    this.signature = '',
     this.exe,
     this.msi,
     this.zip,
@@ -69,11 +70,26 @@ final class AppReleaseInfo {
   final UpdateSource source;
   final DateTime? publishedAt;
   final String releaseNotes;
+  final String signature;
   final ReleaseArtifact? exe;
   final ReleaseArtifact? msi;
   final ReleaseArtifact? zip;
 
   bool get hasAnyArtifact => exe != null || msi != null || zip != null;
+
+  /// Canonical deterministic string signed by the offline Ed25519 release key.
+  String canonicalSignaturePayload() {
+    String fmt(ReleaseArtifact? a) =>
+        a == null ? '' : '${a.filename}:${a.sha256.toLowerCase()}:${a.sizeBytes}';
+    return [
+      version,
+      '$buildNumber',
+      tag,
+      fmt(exe),
+      fmt(msi),
+      fmt(zip),
+    ].join('|');
+  }
 
   static AppReleaseInfo? fromManifestJson(
     Map<String, dynamic> json, {
@@ -93,6 +109,7 @@ final class AppReleaseInfo {
     final publishedAt =
         publishedRaw == null ? null : DateTime.tryParse(publishedRaw);
     final releaseNotes = (json['release_notes'] as String?) ?? '';
+    final signature = (json['signature'] as String?)?.trim() ?? '';
 
     final artifacts = json['artifacts'] as Map<String, dynamic>?;
     return AppReleaseInfo(
@@ -102,6 +119,7 @@ final class AppReleaseInfo {
       source: source,
       publishedAt: publishedAt,
       releaseNotes: releaseNotes,
+      signature: signature,
       exe: ReleaseArtifact.fromJsonMap(
         artifacts?['windows_exe'] as Map<String, dynamic>?,
         baseUrl: baseUrl,

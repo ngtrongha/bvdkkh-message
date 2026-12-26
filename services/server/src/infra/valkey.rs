@@ -10,6 +10,8 @@ use uuid::Uuid;
 pub const REALTIME_FANOUT_CHANNEL: &str = "bvdkkh:realtime:fanout";
 const PRESENCE_KEY_PREFIX: &str = "bvdkkh:presence:";
 const RATE_LIMIT_KEY_PREFIX: &str = "bvdkkh:rl:";
+const REVOKED_USER_KEY_PREFIX: &str = "bvdkkh:revoked:u:";
+const REVOKED_DEVICE_KEY_PREFIX: &str = "bvdkkh:revoked:d:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -115,6 +117,64 @@ impl ValkeyClient {
         let mut conn = self.manager.clone();
         let redis_key = format!("{RATE_LIMIT_KEY_PREFIX}{key}");
         let _: Result<(), _> = conn.del(&redis_key).await;
+    }
+
+    pub async fn mark_user_revoked(&self, user_id: Uuid, revoked_at: i64, ttl_seconds: u64) {
+        let mut conn = self.manager.clone();
+        let key = format!("{REVOKED_USER_KEY_PREFIX}{user_id}");
+        if let Err(e) = conn
+            .set_ex::<_, _, ()>(&key, revoked_at, ttl_seconds.max(60))
+            .await
+        {
+            tracing::debug!(error = %e, %user_id, "valkey mark_user_revoked failed");
+        }
+    }
+
+    pub async fn mark_device_revoked(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        revoked_at: i64,
+        ttl_seconds: u64,
+    ) {
+        let mut conn = self.manager.clone();
+        let key = format!("{REVOKED_DEVICE_KEY_PREFIX}{user_id}:{device_id}");
+        if let Err(e) = conn
+            .set_ex::<_, _, ()>(&key, revoked_at, ttl_seconds.max(60))
+            .await
+        {
+            tracing::debug!(error = %e, %user_id, %device_id, "valkey mark_device_revoked failed");
+        }
+    }
+
+    pub async fn clear_device_revoked(&self, user_id: Uuid, device_id: Uuid) {
+        let mut conn = self.manager.clone();
+        let key = format!("{REVOKED_DEVICE_KEY_PREFIX}{user_id}:{device_id}");
+        let _: Result<(), _> = conn.del(&key).await;
+    }
+
+    pub async fn is_token_revoked(
+        &self,
+        user_id: Uuid,
+        device_id: Uuid,
+        token_iat: i64,
+    ) -> Result<bool, String> {
+        let mut conn = self.manager.clone();
+        let u_key = format!("{REVOKED_USER_KEY_PREFIX}{user_id}");
+        let d_key = format!("{REVOKED_DEVICE_KEY_PREFIX}{user_id}:{device_id}");
+        let (u_rev, d_rev): (Option<i64>, Option<i64>) = redis::pipe()
+            .get(&u_key)
+            .get(&d_key)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| format!("valkey revocation lookup failed: {e}"))?;
+        if u_rev.is_some_and(|ts| token_iat <= ts) {
+            return Ok(true);
+        }
+        if d_rev.is_some_and(|ts| token_iat <= ts) {
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub async fn publish_deliver_users(&self, user_ids: &[Uuid], event_json: &str) {

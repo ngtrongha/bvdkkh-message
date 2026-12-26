@@ -257,12 +257,12 @@ async fn audit_chain_search_security_events_verify_and_export() {
     assert!(page["summary"]["warning_24h"].as_i64().unwrap() >= 3);
     assert!(page["summary"]["failure_24h"].as_i64().unwrap() >= 3);
 
-    // Verify admin login captured X-Forwarded-For IP, user-agent, and request_id
+    // Verify admin login captured rightmost proxy-appended IP, user-agent, and request_id
     let admin_login_event = items
         .iter()
         .find(|e| e["request_id"] == "req-admin-login-001")
         .expect("admin login audit event with request_id");
-    assert_eq!(admin_login_event["actor_ip"], "10.0.2.50");
+    assert_eq!(admin_login_event["actor_ip"], "172.18.0.1");
     assert_eq!(admin_login_event["user_agent"], "BVDKKH-TestClient/0.1.0");
     assert_eq!(admin_login_event["actor_employee_code"], "ADMIN001");
     assert_eq!(admin_login_event["entry_hash"].as_str().unwrap().len(), 64);

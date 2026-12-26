@@ -66,7 +66,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => 875683605;
+  int get rustContentHash => 490863362;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -81,6 +81,7 @@ abstract class RustLibApi extends BaseApi {
   Stream<String> crateApiConnectWsStream({
     required String wsUrl,
     required String bearerToken,
+    Uint8List? pinnedCaPem,
   });
 
   Uint8List crateApiDecryptEnvelope({
@@ -98,11 +99,27 @@ abstract class RustLibApi extends BaseApi {
 
   Future<void> crateApiInitApp();
 
+  Future<int> crateApiLanHttpDownloadFile({
+    required String url,
+    required String destPath,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  });
+
   Future<LanHttpResponseDto> crateApiLanHttpRequest({
     required String method,
     required String url,
     String? bearerToken,
     String? bodyJson,
+    Uint8List? pinnedCaPem,
+  });
+
+  Future<LanHttpResponseDto> crateApiLanHttpUploadFile({
+    required String method,
+    required String url,
+    required String filePath,
+    required String contentType,
+    String? bearerToken,
     Uint8List? pinnedCaPem,
   });
 
@@ -122,9 +139,17 @@ abstract class RustLibApi extends BaseApi {
     required bool allowInsecureDevLoopback,
   });
 
+  bool crateApiVerifyEd25519Signature({
+    required String publicKeyB64,
+    required List<int> message,
+    required String signatureB64,
+  });
+
   Future<void> crateApiWsDisconnect();
 
   Future<void> crateApiWsSendEvent({required String eventJson});
+
+  Future<void> crateApiWsUpdateToken({required String bearerToken});
 }
 
 class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
@@ -139,6 +164,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Stream<String> crateApiConnectWsStream({
     required String wsUrl,
     required String bearerToken,
+    Uint8List? pinnedCaPem,
   }) {
     final sink = RustStreamSink<String>();
     unawaited(
@@ -148,6 +174,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             final serializer = SseSerializer(generalizedFrbRustBinding);
             sse_encode_String(wsUrl, serializer);
             sse_encode_String(bearerToken, serializer);
+            sse_encode_opt_list_prim_u_8_strict(pinnedCaPem, serializer);
             sse_encode_StreamSink_String_Sse(sink, serializer);
             pdeCallFfi(
               generalizedFrbRustBinding,
@@ -161,7 +188,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             decodeErrorData: sse_decode_String,
           ),
           constMeta: kCrateApiConnectWsStreamConstMeta,
-          argValues: [wsUrl, bearerToken, sink],
+          argValues: [wsUrl, bearerToken, pinnedCaPem, sink],
           apiImpl: this,
         ),
       ),
@@ -171,7 +198,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiConnectWsStreamConstMeta => const TaskConstMeta(
     debugName: "connect_ws_stream",
-    argNames: ["wsUrl", "bearerToken", "sink"],
+    argNames: ["wsUrl", "bearerToken", "pinnedCaPem", "sink"],
   );
 
   @override
@@ -290,6 +317,45 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       const TaskConstMeta(debugName: "init_app", argNames: []);
 
   @override
+  Future<int> crateApiLanHttpDownloadFile({
+    required String url,
+    required String destPath,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(url, serializer);
+          sse_encode_String(destPath, serializer);
+          sse_encode_opt_String(bearerToken, serializer);
+          sse_encode_opt_list_prim_u_8_strict(pinnedCaPem, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 6,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_u_16,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiLanHttpDownloadFileConstMeta,
+        argValues: [url, destPath, bearerToken, pinnedCaPem],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLanHttpDownloadFileConstMeta =>
+      const TaskConstMeta(
+        debugName: "lan_http_download_file",
+        argNames: ["url", "destPath", "bearerToken", "pinnedCaPem"],
+      );
+
+  @override
   Future<LanHttpResponseDto> crateApiLanHttpRequest({
     required String method,
     required String url,
@@ -309,7 +375,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 6,
+            funcId: 7,
             port: port_,
           );
         },
@@ -330,13 +396,69 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  Future<LanHttpResponseDto> crateApiLanHttpUploadFile({
+    required String method,
+    required String url,
+    required String filePath,
+    required String contentType,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(method, serializer);
+          sse_encode_String(url, serializer);
+          sse_encode_String(filePath, serializer);
+          sse_encode_String(contentType, serializer);
+          sse_encode_opt_String(bearerToken, serializer);
+          sse_encode_opt_list_prim_u_8_strict(pinnedCaPem, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 8,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_lan_http_response_dto,
+          decodeErrorData: sse_decode_String,
+        ),
+        constMeta: kCrateApiLanHttpUploadFileConstMeta,
+        argValues: [
+          method,
+          url,
+          filePath,
+          contentType,
+          bearerToken,
+          pinnedCaPem,
+        ],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiLanHttpUploadFileConstMeta => const TaskConstMeta(
+    debugName: "lan_http_upload_file",
+    argNames: [
+      "method",
+      "url",
+      "filePath",
+      "contentType",
+      "bearerToken",
+      "pinnedCaPem",
+    ],
+  );
+
+  @override
   String crateApiNormalizeVietnameseForSearch({required String text}) {
     return handler.executeSync(
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(text, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 7)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -361,7 +483,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
       SyncTask(
         callFfi: () {
           final serializer = SseSerializer(generalizedFrbRustBinding);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 8)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_String,
@@ -388,7 +510,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_u_64(totalSize, serializer);
           sse_encode_u_64(chunkSize, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 9)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 11)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_list_file_chunk_plan,
@@ -421,7 +543,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           sse_encode_String(wsUrl, serializer);
           sse_encode_list_prim_u_8_loose(pinnedRootCaPem, serializer);
           sse_encode_bool(allowInsecureDevLoopback, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 10)!;
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 12)!;
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -450,6 +572,38 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
+  bool crateApiVerifyEd25519Signature({
+    required String publicKeyB64,
+    required List<int> message,
+    required String signatureB64,
+  }) {
+    return handler.executeSync(
+      SyncTask(
+        callFfi: () {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(publicKeyB64, serializer);
+          sse_encode_list_prim_u_8_loose(message, serializer);
+          sse_encode_String(signatureB64, serializer);
+          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 13)!;
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_bool,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiVerifyEd25519SignatureConstMeta,
+        argValues: [publicKeyB64, message, signatureB64],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiVerifyEd25519SignatureConstMeta =>
+      const TaskConstMeta(
+        debugName: "verify_ed25519_signature",
+        argNames: ["publicKeyB64", "message", "signatureB64"],
+      );
+
+  @override
   Future<void> crateApiWsDisconnect() {
     return handler.executeNormal(
       NormalTask(
@@ -458,7 +612,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 11,
+            funcId: 14,
             port: port_,
           );
         },
@@ -486,7 +640,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 12,
+            funcId: 15,
             port: port_,
           );
         },
@@ -503,6 +657,36 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
 
   TaskConstMeta get kCrateApiWsSendEventConstMeta =>
       const TaskConstMeta(debugName: "ws_send_event", argNames: ["eventJson"]);
+
+  @override
+  Future<void> crateApiWsUpdateToken({required String bearerToken}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_String(bearerToken, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 16,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_unit,
+          decodeErrorData: null,
+        ),
+        constMeta: kCrateApiWsUpdateTokenConstMeta,
+        argValues: [bearerToken],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiWsUpdateTokenConstMeta => const TaskConstMeta(
+    debugName: "ws_update_token",
+    argNames: ["bearerToken"],
+  );
 
   @protected
   AnyhowException dco_decode_AnyhowException(dynamic raw) {

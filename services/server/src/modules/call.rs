@@ -1,8 +1,14 @@
 use crate::error::AppError;
+use crate::modules::access::assert_conversation_member;
 use crate::security::RequireAuth;
 use crate::state::AppState;
 use crate::store::DataStore;
-use axum::{Json, extract::State};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::HeaderMap,
+};
 use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -155,6 +161,7 @@ pub async fn request_call_token(
             "media_type must be 'audio' or 'video'".to_string(),
         ));
     }
+    assert_conversation_member(&state.store, req.conversation_id, claims.sub).await?;
 
     let (api_key, api_secret) = match (
         state.config.livekit_api_key.as_deref(),
@@ -308,10 +315,100 @@ pub async fn list_call_history(
     }
 }
 
+fn resolve_livekit_credentials(state: &AppState) -> Result<(&str, &str), AppError> {
+    match (
+        state.config.livekit_api_key.as_deref(),
+        state.config.livekit_api_secret.as_deref(),
+    ) {
+        (Some(k), Some(s)) => Ok((k, s)),
+        _ if state.config.is_production => Err(AppError::ServiceUnavailable(
+            "LiveKit credentials are not configured".to_string(),
+        )),
+        _ => Ok(("devkey", "devsecret_hospital_lan_only_32bytes")),
+    }
+}
+
+fn verify_livekit_webhook_jwt(
+    auth_header: &str,
+    api_key: &str,
+    api_secret: &str,
+    raw_body: &[u8],
+) -> Result<(), AppError> {
+    use sha2::Digest;
+
+    let token = auth_header
+        .trim()
+        .strip_prefix("Bearer ")
+        .unwrap_or(auth_header.trim());
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 {
+        return Err(AppError::Unauthorized(
+            "Malformed LiveKit webhook token".to_string(),
+        ));
+    }
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(parts[2])
+        .map_err(|_| AppError::Unauthorized("Invalid webhook signature encoding".to_string()))?;
+
+    let mut mac = HmacSha256::new_from_slice(api_secret.as_bytes())
+        .map_err(|_| AppError::Internal("invalid LiveKit signing key".to_string()))?;
+    mac.update(signing_input.as_bytes());
+    mac.verify_slice(&sig_bytes)
+        .map_err(|_| AppError::Unauthorized("Invalid LiveKit webhook signature".to_string()))?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(parts[1])
+        .map_err(|_| AppError::Unauthorized("Invalid webhook payload encoding".to_string()))?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| AppError::Unauthorized("Invalid webhook claims JSON".to_string()))?;
+
+    if claims.get("iss").and_then(|v| v.as_str()) != Some(api_key) {
+        return Err(AppError::Unauthorized(
+            "LiveKit webhook issuer mismatch".to_string(),
+        ));
+    }
+    let now = Utc::now().timestamp();
+    if let Some(exp) = claims.get("exp").and_then(|v| v.as_i64())
+        && exp <= now - 5
+    {
+        return Err(AppError::Unauthorized(
+            "LiveKit webhook token expired".to_string(),
+        ));
+    }
+
+    let claimed_sha = claims
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| AppError::Unauthorized("Missing sha256 claim in webhook token".to_string()))?;
+    let actual_digest = Sha256::digest(raw_body);
+    let expected_std = STANDARD.encode(actual_digest);
+    let expected_url = URL_SAFE_NO_PAD.encode(actual_digest);
+    let trimmed = claimed_sha.trim();
+    if trimmed != expected_std && trimmed != expected_url {
+        return Err(AppError::Unauthorized(
+            "LiveKit webhook body hash mismatch".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn livekit_webhook(
     State(state): State<AppState>,
-    Json(payload): Json<serde_json::Value>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let (api_key, api_secret) = resolve_livekit_credentials(&state)?;
+    let auth_header = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::Unauthorized("Missing LiveKit webhook Authorization".to_string()))?;
+    verify_livekit_webhook_jwt(auth_header, api_key, api_secret, &body)?;
+
+    let payload: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| AppError::BadRequest(format!("Invalid webhook JSON payload: {e}")))?;
+
     let event = payload
         .get("event")
         .and_then(|v| v.as_str())

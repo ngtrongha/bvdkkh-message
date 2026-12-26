@@ -12,6 +12,10 @@ param(
 
   [string]$ReleaseNotes = "",
 
+  [string]$ManifestSignature = "",
+
+  [string]$SigningKeyB64 = "",
+
   [switch]$SkipExe,
 
   [switch]$SkipMsi
@@ -151,11 +155,37 @@ try {
     tag           = $Tag
     published_at  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     release_notes = $ReleaseNotes
+    signature     = $ManifestSignature
     artifacts     = $ArtifactsMap
   }
   $ManifestJson = $Manifest | ConvertTo-Json -Depth 6
   $ManifestPath = Join-Path $ResolvedOutput "latest.json"
   [System.IO.File]::WriteAllText($ManifestPath, $ManifestJson + "`n", $Utf8NoBom)
+
+  $EffectiveSigningKey = if (-not [string]::IsNullOrWhiteSpace($SigningKeyB64)) {
+    $SigningKeyB64
+  } else {
+    $env:UPDATE_SIGNING_PRIVATE_KEY_B64
+  }
+  if ([string]::IsNullOrWhiteSpace($ManifestSignature) -and -not [string]::IsNullOrWhiteSpace($EffectiveSigningKey)) {
+    $prevKey = $env:UPDATE_SIGNING_PRIVATE_KEY_B64
+    try {
+      $env:UPDATE_SIGNING_PRIVATE_KEY_B64 = $EffectiveSigningKey
+      $SignExe = Join-Path $RepoRoot "target\release\sign_release.exe"
+      if (Test-Path $SignExe) {
+        Write-Host "Signing latest.json using $SignExe"
+        & $SignExe sign $ManifestPath
+      } else {
+        Write-Host "Signing latest.json using cargo run --bin sign_release"
+        & cargo run --quiet --package hospital-chat-server --bin sign_release -- sign $ManifestPath
+      }
+      if ($LASTEXITCODE -ne 0) {
+        throw "sign_release failed with exit code $LASTEXITCODE"
+      }
+    } finally {
+      $env:UPDATE_SIGNING_PRIVATE_KEY_B64 = $prevKey
+    }
+  }
 
   Write-Host "Release packaging complete:"
   Get-ChildItem -Path $ResolvedOutput | Select-Object Name, Length | Format-Table -AutoSize

@@ -299,7 +299,9 @@ void main() {
     await tester.tap(find.text('Lưu mã PIN'));
     await tester.pumpAndSettle();
     expect(prefs.quickLockPinEnabled, isTrue);
-    expect(prefs.quickLockPin, '1234');
+    expect(prefs.quickLockPin, startsWith('sha256:'));
+    expect(prefs.verifyQuickLockPin('1234'), isTrue);
+    expect(prefs.verifyQuickLockPin('9999'), isFalse);
 
     // Lock workspace immediately
     await tester.ensureVisible(find.text('Khóa nhanh ngay (Ctrl+L)'));

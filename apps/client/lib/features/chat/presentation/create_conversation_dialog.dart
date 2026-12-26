@@ -192,8 +192,12 @@ class _CreateConversationDialogState extends State<_CreateConversationDialog> {
             ),
             const SizedBox(height: 12),
             DropdownButtonFormField<ConversationType>(
-              initialValue: _type,
-              decoration: const InputDecoration(labelText: 'Loại phòng'),
+              initialValue: _type == ConversationType.secretE2ee
+                  ? ConversationType.group
+                  : _type,
+              decoration: const InputDecoration(
+                labelText: 'Loại phòng (TLS 1.3 & AES-256-GCM)',
+              ),
               items: const [
                 DropdownMenuItem(
                   value: ConversationType.group,
@@ -203,16 +207,12 @@ class _CreateConversationDialogState extends State<_CreateConversationDialog> {
                   value: ConversationType.department,
                   child: Text('Nhóm Khoa / Phòng'),
                 ),
-                DropdownMenuItem(
-                  value: ConversationType.secretE2ee,
-                  child: Text('Chat bí mật (E2EE)'),
-                ),
               ],
               onChanged: (v) {
                 if (v != null) {
                   setState(() {
                     _type = v;
-                    _isE2ee = v == ConversationType.secretE2ee;
+                    _isE2ee = false;
                   });
                 }
               },

@@ -8,6 +8,7 @@ import '../../../core/services/app_storage_paths.dart';
 import '../../../core/services/client_log_service.dart';
 import '../../../core/services/desktop_notification_service.dart';
 import '../../../core/services/desktop_system_service.dart';
+import '../../chat/providers/chat_providers.dart';
 import '../../settings/providers/settings_providers.dart';
 import '../models/app_release_info.dart';
 import '../services/app_updater_service.dart';
@@ -91,9 +92,14 @@ final class UpdateState {
   }
 }
 
-final appUpdaterServiceProvider = Provider<AppUpdaterService>(
-  (ref) => AppUpdaterService(),
-);
+final appUpdaterServiceProvider = Provider<AppUpdaterService>((ref) {
+  final prefs = ref.watch(appPreferencesProvider);
+  final rustCore = ref.watch(rustCoreServiceProvider);
+  return AppUpdaterService(
+    pinnedCaPem: prefs.cachedPinnedCaPem,
+    verifySignature: rustCore.verifyEd25519Signature,
+  );
+});
 
 class UpdaterController extends Notifier<UpdateState> {
   Timer? _initialTimer;

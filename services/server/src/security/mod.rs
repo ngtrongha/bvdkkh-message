@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_protocol::auth::UserRole;
 use shared_protocol::crypto::EnvelopePayload;
+use std::collections::HashMap;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -44,28 +45,73 @@ pub fn verify_password(password: &str, password_hash: &str) -> Result<bool, AppE
         .is_ok())
 }
 
+pub async fn hash_password_async(password: String) -> Result<String, AppError> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|e| AppError::Internal(format!("argon2 task join failed: {e}")))?
+}
+
+pub async fn verify_password_async(
+    password: String,
+    password_hash: String,
+) -> Result<bool, AppError> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &password_hash))
+        .await
+        .map_err(|e| AppError::Internal(format!("argon2 task join failed: {e}")))?
+}
+
 pub fn sha256_hex(input: &[u8]) -> String {
     hex::encode(Sha256::digest(input))
 }
 
 pub struct EnvelopeEncryptor {
-    cipher: Aes256Gcm,
+    ciphers: HashMap<u16, Aes256Gcm>,
     key_version: u16,
 }
 
 impl EnvelopeEncryptor {
-    pub fn from_hex(hex_key: &str, key_version: u16) -> Result<Self, AppError> {
+    fn parse_cipher(hex_key: &str, label: &str) -> Result<Aes256Gcm, AppError> {
         let bytes = hex::decode(hex_key.trim())
-            .map_err(|_| AppError::Internal("invalid ENVELOPE_MASTER_KEY_HEX".to_string()))?;
+            .map_err(|_| AppError::Internal(format!("invalid {label}")))?;
         if bytes.len() != 32 {
-            return Err(AppError::Internal(
-                "ENVELOPE_MASTER_KEY_HEX must decode to 32 bytes".to_string(),
-            ));
+            return Err(AppError::Internal(format!(
+                "{label} must decode to 32 bytes"
+            )));
         }
-        let cipher = Aes256Gcm::new_from_slice(&bytes)
-            .map_err(|_| AppError::Internal("failed to init AES-256-GCM".to_string()))?;
+        Aes256Gcm::new_from_slice(&bytes)
+            .map_err(|_| AppError::Internal("failed to init AES-256-GCM".to_string()))
+    }
+
+    pub fn from_hex(hex_key: &str, key_version: u16) -> Result<Self, AppError> {
+        Self::from_hex_with_previous(hex_key, key_version, None)
+    }
+
+    /// Initializes the envelope encryptor with an active key version plus optional
+    /// previous keys formatted as `"1:<64-hex>,2:<64-hex>"` for seamless rotation.
+    pub fn from_hex_with_previous(
+        hex_key: &str,
+        key_version: u16,
+        previous_keys: Option<&str>,
+    ) -> Result<Self, AppError> {
+        let mut ciphers = HashMap::new();
+        if let Some(prev) = previous_keys {
+            for entry in prev.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let (ver_str, key_str) = entry.split_once(':').ok_or_else(|| {
+                    AppError::Internal(
+                        "ENVELOPE_PREVIOUS_KEYS entries must use 'version:hex' format".to_string(),
+                    )
+                })?;
+                let ver: u16 = ver_str.trim().parse().map_err(|_| {
+                    AppError::Internal("invalid key version in ENVELOPE_PREVIOUS_KEYS".to_string())
+                })?;
+                let cipher = Self::parse_cipher(key_str, "ENVELOPE_PREVIOUS_KEYS")?;
+                ciphers.insert(ver, cipher);
+            }
+        }
+        let active = Self::parse_cipher(hex_key, "ENVELOPE_MASTER_KEY_HEX")?;
+        ciphers.insert(key_version, active);
         Ok(Self {
-            cipher,
+            ciphers,
             key_version,
         })
     }
@@ -74,18 +120,23 @@ impl EnvelopeEncryptor {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);
         let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte key is valid");
+        let mut ciphers = HashMap::new();
+        ciphers.insert(key_version, cipher);
         Self {
-            cipher,
+            ciphers,
             key_version,
         }
     }
 
     pub fn encrypt(&self, plaintext: &[u8]) -> Result<EnvelopePayload, AppError> {
+        let cipher = self
+            .ciphers
+            .get(&self.key_version)
+            .ok_or_else(|| AppError::Internal("active envelope key missing".to_string()))?;
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = self
-            .cipher
+        let ciphertext = cipher
             .encrypt(nonce, plaintext)
             .map_err(|_| AppError::Internal("envelope encryption failed".to_string()))?;
         Ok(EnvelopePayload {
@@ -99,8 +150,14 @@ impl EnvelopeEncryptor {
         if payload.nonce.len() != 12 {
             return Err(AppError::Internal("invalid envelope nonce length".to_string()));
         }
+        let cipher = self.ciphers.get(&payload.key_version).ok_or_else(|| {
+            AppError::Internal(format!(
+                "missing envelope decryption key version {}",
+                payload.key_version
+            ))
+        })?;
         let nonce = Nonce::from_slice(&payload.nonce);
-        self.cipher
+        cipher
             .decrypt(nonce, payload.ciphertext.as_ref())
             .map_err(|_| AppError::Internal("envelope decryption failed".to_string()))
     }
@@ -369,6 +426,13 @@ impl axum::extract::FromRequestParts<crate::state::AppState> for RequireAuth {
         state: &crate::state::AppState,
     ) -> Result<Self, Self::Rejection> {
         let claims = extract_bearer_claims(&parts.headers, &state.security.tokens)?;
+        if state
+            .infra
+            .is_token_revoked(claims.sub, claims.dev, claims.iat)
+            .await
+        {
+            return Err(AppError::Unauthorized("Session revoked".to_string()));
+        }
         Ok(Self(claims))
     }
 }
@@ -384,6 +448,13 @@ impl axum::extract::FromRequestParts<crate::state::AppState> for RequireAdmin {
         state: &crate::state::AppState,
     ) -> Result<Self, Self::Rejection> {
         let claims = extract_bearer_claims(&parts.headers, &state.security.tokens)?;
+        if state
+            .infra
+            .is_token_revoked(claims.sub, claims.dev, claims.iat)
+            .await
+        {
+            return Err(AppError::Unauthorized("Session revoked".to_string()));
+        }
         if !claims.role.is_admin() {
             return Err(AppError::Forbidden("Admin role required".to_string()));
         }

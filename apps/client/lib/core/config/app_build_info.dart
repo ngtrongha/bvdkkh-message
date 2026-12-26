@@ -15,6 +15,13 @@ abstract final class AppBuildInfo {
     defaultValue: 'ngtrongha/bvdkkh-message',
   );
 
+  /// Optional base64/base64url Ed25519 public key used to verify signed
+  /// `latest.json` release manifests on air-gapped LAN servers.
+  static const String releaseSigningPublicKeyB64 = String.fromEnvironment(
+    'UPDATE_SIGNING_PUBLIC_KEY_B64',
+    defaultValue: '',
+  );
+
   static String get displayVersion => 'v$version';
 }
 

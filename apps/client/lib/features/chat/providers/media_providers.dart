@@ -60,12 +60,35 @@ class MediaCacheController extends Notifier<Map<String, Uint8List>> {
     if (cachedPath != null && await File(cachedPath).exists()) {
       return cachedPath;
     }
+    final mediaDir = await AppStoragePaths.mediaCacheDir();
+    final safeName = fileName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final file = File(p.join(mediaDir.path, '${attachmentId}_$safeName'));
+
+    // Prefer streaming directly to disk via native Rust core (zero Base64 bloat).
+    final auth = ref.read(authControllerProvider);
+    if (auth.isLiveServerMode && auth.accessToken != null) {
+      try {
+        final prefs = ref.read(appPreferencesProvider);
+        final ok = await ref
+            .read(hospitalApiClientProvider)
+            .downloadMediaToFile(
+              baseUrl: prefs.lanServerUrl,
+              accessToken: auth.accessToken!,
+              attachmentId: attachmentId,
+              destPath: file.path,
+            );
+        if (ok && await file.exists()) {
+          _tempPaths[attachmentId] = file.path;
+          return file.path;
+        }
+      } catch (_) {
+        // Fall through to JSON Base64 download (e.g. DartFallbackRustCoreService).
+      }
+    }
+
     final bytes = await ensureLoaded(attachmentId);
     if (bytes == null) return null;
     try {
-      final mediaDir = await AppStoragePaths.mediaCacheDir();
-      final safeName = fileName.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
-      final file = File(p.join(mediaDir.path, '${attachmentId}_$safeName'));
       await file.writeAsBytes(bytes, flush: true);
       _tempPaths[attachmentId] = file.path;
       return file.path;

@@ -6,6 +6,7 @@ use crate::security::{EnvelopeEncryptor, TokenService};
 use crate::store::{DataStore, MemoryStore};
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone)]
 pub struct SecurityContext {
@@ -16,7 +17,11 @@ pub struct SecurityContext {
 impl SecurityContext {
     pub fn from_config(config: &AppConfig) -> Result<Self, AppError> {
         let envelope = match &config.envelope_master_key_hex {
-            Some(hex_key) => EnvelopeEncryptor::from_hex(hex_key, 1)?,
+            Some(hex_key) => EnvelopeEncryptor::from_hex_with_previous(
+                hex_key,
+                config.envelope_key_version,
+                config.envelope_previous_keys.as_deref(),
+            )?,
             None if config.is_production => {
                 return Err(AppError::Internal(
                     "ENVELOPE_MASTER_KEY_HEX is required in production".to_string(),
@@ -26,7 +31,7 @@ impl SecurityContext {
                 tracing::warn!(
                     "ENVELOPE_MASTER_KEY_HEX not set; generating ephemeral key for development"
                 );
-                EnvelopeEncryptor::generate_ephemeral(1)
+                EnvelopeEncryptor::generate_ephemeral(config.envelope_key_version)
             }
         };
 
@@ -61,6 +66,7 @@ pub struct AppState {
     pub security: SecurityContext,
     pub hub: RealtimeHub,
     pub infra: InfraContext,
+    pub started_at: Instant,
 }
 
 impl AppState {
@@ -71,6 +77,7 @@ impl AppState {
             security,
             hub: RealtimeHub::new(),
             infra: InfraContext::empty(),
+            started_at: Instant::now(),
         }
     }
 
@@ -81,6 +88,7 @@ impl AppState {
             security,
             hub: RealtimeHub::new(),
             infra: InfraContext::empty(),
+            started_at: Instant::now(),
         }
     }
 

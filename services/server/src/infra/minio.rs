@@ -61,6 +61,7 @@ pub struct MinioClient {
     bucket: String,
     region: String,
     http: Client,
+    stream_http: Client,
     health_http: Client,
 }
 
@@ -87,6 +88,13 @@ impl MinioClient {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| AppError::Internal(format!("Failed to build MinIO HTTP client: {e}")))?;
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(600))
+            .build()
+            .map_err(|e| {
+                AppError::Internal(format!("Failed to build MinIO streaming HTTP client: {e}"))
+            })?;
         let health_http = Client::builder()
             .timeout(Duration::from_secs(3))
             .build()
@@ -102,6 +110,7 @@ impl MinioClient {
             bucket: bucket.trim().to_string(),
             region: region.trim().to_string(),
             http,
+            stream_http,
             health_http,
         })
     }
@@ -117,10 +126,21 @@ impl MinioClient {
         payload_bytes: &[u8],
         content_type: Option<&str>,
     ) -> HeaderMap {
+        let payload_hash = sha256_hex_bytes(payload_bytes);
+        self.sign_v4_headers_with_hash(method, canonical_uri, &payload_hash, content_type)
+    }
+
+    fn sign_v4_headers_with_hash(
+        &self,
+        method: &str,
+        canonical_uri: &str,
+        payload_hash: &str,
+        content_type: Option<&str>,
+    ) -> HeaderMap {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
-        let payload_hash = sha256_hex_bytes(payload_bytes);
+        let payload_hash = payload_hash.to_ascii_lowercase();
 
         let mut canonical_headers_list: Vec<(&str, String)> = vec![
             ("host", self.host_header.clone()),
@@ -258,6 +278,62 @@ impl MinioClient {
         Ok(())
     }
 
+    pub async fn put_object_from_file(
+        &self,
+        key: &str,
+        content_type: &str,
+        file_path: &std::path::Path,
+        size_bytes: u64,
+        sha256_hex: &str,
+    ) -> Result<(), AppError> {
+        use tokio::io::AsyncReadExt;
+
+        let canonical_uri = canonical_path_for_object(&self.bucket, Some(key));
+        let url = format!("{}{}", self.endpoint, canonical_uri);
+        let mut headers = self.sign_v4_headers_with_hash(
+            "PUT",
+            &canonical_uri,
+            sha256_hex,
+            Some(content_type),
+        );
+        if let Ok(len_val) = HeaderValue::from_str(&size_bytes.to_string()) {
+            headers.insert(reqwest::header::CONTENT_LENGTH, len_val);
+        }
+
+        let file = tokio::fs::File::open(file_path)
+            .await
+            .map_err(|e| AppError::Internal(format!("Open spool file for MinIO PUT failed: {e}")))?;
+
+        let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            let n = f.read(&mut buf).await?;
+            if n == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                buf.truncate(n);
+                Ok(Some((axum::body::Bytes::from(buf), f)))
+            }
+        });
+
+        let resp = self
+            .stream_http
+            .request(Method::PUT, &url)
+            .headers(headers)
+            .body(reqwest::Body::wrap_stream(stream))
+            .send()
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("MinIO streaming PUT failed: {e}")))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "MinIO streaming PUT object '{key}' failed ({status}): {body}"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn get_object(&self, key: &str) -> Result<Option<(String, Vec<u8>)>, AppError> {
         let canonical_uri = canonical_path_for_object(&self.bucket, Some(key));
         let url = format!("{}{}", self.endpoint, canonical_uri);
@@ -294,6 +370,58 @@ impl MinioClient {
             .to_vec();
         Ok(Some((mime, bytes)))
     }
+
+    pub async fn get_object_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, Option<u64>, reqwest::Response)>, AppError> {
+        let canonical_uri = canonical_path_for_object(&self.bucket, Some(key));
+        let url = format!("{}{}", self.endpoint, canonical_uri);
+        let headers = self.sign_v4_headers("GET", &canonical_uri, b"", None);
+
+        let resp = self
+            .stream_http
+            .request(Method::GET, &url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| AppError::ServiceUnavailable(format!("MinIO GET stream failed: {e}")))?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "MinIO GET stream '{key}' failed ({status}): {body}"
+            )));
+        }
+        let mime = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let content_len = resp.content_length();
+        Ok(Some((mime, content_len, resp)))
+    }
+}
+
+/// Converts a `reqwest::Response` into a streaming Axum body without buffering
+/// the entire object in RAM or requiring `reqwest/stream`.
+pub fn response_to_stream_body(resp: reqwest::Response) -> axum::body::Body {
+    let stream = futures_util::stream::try_unfold(resp, |mut r| async move {
+        match r.chunk().await {
+            Ok(Some(chunk)) => Ok::<_, std::io::Error>(Some((chunk, r))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(std::io::Error::other(e.to_string())),
+        }
+    });
+    axum::body::Body::from_stream(stream)
+}
+
+impl MinioClient {
 
     pub async fn delete_object(&self, key: &str) -> Result<(), AppError> {
         let canonical_uri = canonical_path_for_object(&self.bucket, Some(key));
@@ -471,6 +599,30 @@ mod tests {
 
         client.delete_object("avatars/u1/v1.png").await.unwrap();
         assert!(client.get_object("avatars/u1/v1.png").await.unwrap().is_none());
+
+        // Streaming upload from temp file
+        let stream_payload: Vec<u8> = (0..150_000).map(|i| (i % 251) as u8).collect();
+        let stream_sha = sha256_hex_bytes(&stream_payload);
+        let temp_path = std::env::temp_dir().join(format!("minio_stream_test_{}.bin", uuid::Uuid::now_v7()));
+        tokio::fs::write(&temp_path, &stream_payload).await.unwrap();
+        client
+            .put_object_from_file(
+                "attachments/s1/big.bin",
+                "application/octet-stream",
+                &temp_path,
+                stream_payload.len() as u64,
+                &stream_sha,
+            )
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+
+        let got_stream = client
+            .get_object("attachments/s1/big.bin")
+            .await
+            .unwrap()
+            .expect("streamed object exists");
+        assert_eq!(got_stream.1, stream_payload);
 
         server.abort();
     }

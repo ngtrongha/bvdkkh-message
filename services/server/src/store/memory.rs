@@ -2,7 +2,9 @@ use crate::error::AppError;
 use crate::modules::access::{
     EffectiveUserAccess, seed_default_positions, would_create_department_cycle,
 };
-use crate::security::{EnvelopeEncryptor, hash_password, sha256_hex, verify_password};
+use crate::security::{
+    EnvelopeEncryptor, hash_password_async, sha256_hex, verify_password_async,
+};
 use chrono::{DateTime, Duration, Utc};
 use rand::RngCore;
 use shared_protocol::auth::{
@@ -174,8 +176,10 @@ struct MemoryDb {
     activation_codes: Vec<StoredActivationCode>,
     devices: HashMap<(Uuid, Uuid), StoredDevice>,
     conversations: HashMap<Uuid, StoredConversation>,
+    read_cursors: HashMap<(Uuid, Uuid), i64>,
     messages: Vec<StoredMessage>,
     reactions: HashSet<(Uuid, Uuid, String)>,
+    message_acks: HashMap<(Uuid, Uuid), DateTime<Utc>>,
     attachments: HashMap<Uuid, StoredAttachment>,
     personal_folders: HashMap<Uuid, StoredPersonalFolder>,
     personal_documents: HashMap<Uuid, StoredPersonalDocument>,
@@ -324,7 +328,7 @@ impl MemoryStore {
         }
 
         let admin_id = Uuid::now_v7();
-        let admin_hash = hash_password("Admin#2026!")?;
+        let admin_hash = hash_password_async("Admin#2026!".to_string()).await?;
         let admin_user = StoredUser {
             id: admin_id,
             employee_code: "ADMIN001".to_string(),
@@ -490,18 +494,24 @@ impl MemoryStore {
         current_password: &str,
         new_password_hash: String,
     ) -> Result<(), AppError> {
+        let stored_hash = {
+            let db = self.inner.read().await;
+            let user = db
+                .users
+                .get(&user_id)
+                .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+            user.password_hash
+                .clone()
+                .ok_or_else(|| AppError::Unauthorized("Password not set for account".to_string()))?
+        };
+        if !verify_password_async(current_password.to_string(), stored_hash).await? {
+            return Err(AppError::Unauthorized("Current password is incorrect".to_string()));
+        }
         let mut db = self.inner.write().await;
         let user = db
             .users
             .get_mut(&user_id)
             .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
-        let stored_hash = user
-            .password_hash
-            .as_deref()
-            .ok_or_else(|| AppError::Unauthorized("Password not set for account".to_string()))?;
-        if !verify_password(current_password, stored_hash)? {
-            return Err(AppError::Unauthorized("Current password is incorrect".to_string()));
-        }
         user.password_hash = Some(new_password_hash);
         user.must_change_password = false;
         user.updated_at = Utc::now();
@@ -619,31 +629,34 @@ impl MemoryStore {
         device: &DeviceRegistration,
     ) -> Result<AuthUserRecord, AppError> {
         let code = employee_code.trim().to_uppercase();
-        let mut db = self.inner.write().await;
-        Self::ensure_positions_seeded(&mut db);
-        let user_id = *db
-            .employee_code_index
-            .get(&code)
-            .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
-        let user = db
-            .users
-            .get(&user_id)
-            .cloned()
-            .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
+        let (user_id, user, hash) = {
+            let mut db = self.inner.write().await;
+            Self::ensure_positions_seeded(&mut db);
+            let user_id = *db
+                .employee_code_index
+                .get(&code)
+                .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
+            let user = db
+                .users
+                .get(&user_id)
+                .cloned()
+                .ok_or_else(|| AppError::Unauthorized("Invalid credentials".to_string()))?;
 
-        if user.status != AccountStatus::Active {
-            return Err(AppError::Forbidden(
-                "Account is not active. Please contact IT Admin.".to_string(),
-            ));
-        }
-        let hash = user
-            .password_hash
-            .as_deref()
-            .ok_or_else(|| AppError::Forbidden("Account requires activation first".to_string()))?;
-        if !verify_password(password, hash)? {
+            if user.status != AccountStatus::Active {
+                return Err(AppError::Forbidden(
+                    "Account is not active. Please contact IT Admin.".to_string(),
+                ));
+            }
+            let hash = user.password_hash.clone().ok_or_else(|| {
+                AppError::Forbidden("Account requires activation first".to_string())
+            })?;
+            (user_id, user, hash)
+        };
+        if !verify_password_async(password.to_string(), hash).await? {
             return Err(AppError::Unauthorized("Invalid credentials".to_string()));
         }
 
+        let mut db = self.inner.write().await;
         let refresh_token = generate_hex_token(32);
         let refresh_hash = sha256_hex(refresh_token.as_bytes());
         db.devices.insert(
@@ -1452,6 +1465,10 @@ impl MemoryStore {
                 last_message_at: existing.last_message_at,
                 member_count: existing.member_ids.len() as u32,
                 peer_user_id,
+                unread_count: existing
+                    .last_seq_id
+                    .saturating_sub(*db.read_cursors.get(&(existing.id, creator_id)).unwrap_or(&0))
+                    as u32,
             });
         }
 
@@ -1496,6 +1513,7 @@ impl MemoryStore {
             last_message_at: None,
             member_count: members.len() as u32,
             peer_user_id,
+            unread_count: 0,
         })
     }
 
@@ -1536,11 +1554,31 @@ impl MemoryStore {
                     last_message_at: c.last_message_at,
                     member_count: c.member_ids.len() as u32,
                     peer_user_id,
+                    unread_count: c
+                        .last_seq_id
+                        .saturating_sub(*db.read_cursors.get(&(c.id, user_id)).unwrap_or(&0))
+                        as u32,
                 }
             })
             .collect();
         items.sort_by_key(|a| std::cmp::Reverse(a.last_message_at));
         items
+    }
+
+    pub async fn mark_conversation_read(
+        &self,
+        conversation_id: Uuid,
+        user_id: Uuid,
+        last_read_seq_id: i64,
+    ) {
+        let mut db = self.inner.write().await;
+        let entry = db
+            .read_cursors
+            .entry((conversation_id, user_id))
+            .or_insert(0);
+        if last_read_seq_id > *entry {
+            *entry = last_read_seq_id;
+        }
     }
 
     pub async fn conversation_members(&self, conversation_id: Uuid) -> Option<Vec<Uuid>> {
@@ -1855,6 +1893,148 @@ impl MemoryStore {
             });
         }
         Ok(items)
+    }
+
+    pub async fn get_messages_before(
+        &self,
+        envelope: &EnvelopeEncryptor,
+        user_id: Uuid,
+        conversation_id: Uuid,
+        before_seq_id: i64,
+        limit: usize,
+    ) -> Result<Vec<SyncMessageItem>, AppError> {
+        let db = self.inner.read().await;
+        let conv = db
+            .conversations
+            .get(&conversation_id)
+            .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+        if !conv.member_ids.contains(&user_id) {
+            return Err(AppError::Forbidden(
+                "Not a member of this conversation".to_string(),
+            ));
+        }
+
+        let mut selected: Vec<&StoredMessage> = db
+            .messages
+            .iter()
+            .filter(|m| m.conversation_id == conversation_id && m.seq_id < before_seq_id)
+            .collect();
+        selected.sort_by_key(|m| std::cmp::Reverse(m.seq_id));
+        selected.truncate(limit);
+        selected.reverse();
+
+        let mut items = Vec::with_capacity(selected.len());
+        for m in selected {
+            let plain = envelope.decrypt(&m.envelope)?;
+            let body = if m.recalled_at.is_some() {
+                String::new()
+            } else {
+                String::from_utf8(plain)
+                    .map_err(|_| AppError::Internal("corrupted utf8".to_string()))?
+            };
+            let sender_name = db
+                .users
+                .get(&m.sender_id)
+                .map(|u| u.full_name.clone())
+                .unwrap_or_else(|| "Unknown".to_string());
+            items.push(SyncMessageItem {
+                id: m.id,
+                conversation_id: m.conversation_id,
+                seq_id: m.seq_id,
+                client_msg_id: m.client_msg_id,
+                sender_id: m.sender_id,
+                sender_name,
+                kind: m.kind,
+                body,
+                reply_to_id: m.reply_to_id,
+                is_urgent: m.is_urgent,
+                recalled_at: m.recalled_at,
+                created_at: m.created_at,
+            });
+        }
+        Ok(items)
+    }
+
+    pub async fn ack_urgent_message(
+        &self,
+        user_id: Uuid,
+        conversation_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<(shared_protocol::messaging::UrgentMessageAckDto, Vec<Uuid>), AppError> {
+        let mut db = self.inner.write().await;
+        let conv = db
+            .conversations
+            .get(&conversation_id)
+            .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+        if !conv.member_ids.contains(&user_id) {
+            return Err(AppError::Forbidden(
+                "Not a member of this conversation".to_string(),
+            ));
+        }
+        let members: Vec<Uuid> = conv.member_ids.iter().copied().collect();
+        let exists = db
+            .messages
+            .iter()
+            .any(|m| m.id == message_id && m.conversation_id == conversation_id);
+        if !exists {
+            return Err(AppError::NotFound(
+                "Message not found in this conversation".to_string(),
+            ));
+        }
+        let now = Utc::now();
+        let acked_at = *db.message_acks.entry((message_id, user_id)).or_insert(now);
+        let full_name = db
+            .users
+            .get(&user_id)
+            .map(|u| u.full_name.clone())
+            .unwrap_or_else(|| "Nhân viên".to_string());
+        Ok((
+            shared_protocol::messaging::UrgentMessageAckDto {
+                message_id,
+                user_id,
+                full_name,
+                acked_at,
+            },
+            members,
+        ))
+    }
+
+    pub async fn list_urgent_message_acks(
+        &self,
+        user_id: Uuid,
+        conversation_id: Uuid,
+        message_id: Uuid,
+    ) -> Result<Vec<shared_protocol::messaging::UrgentMessageAckDto>, AppError> {
+        let db = self.inner.read().await;
+        let conv = db
+            .conversations
+            .get(&conversation_id)
+            .ok_or_else(|| AppError::NotFound("Conversation not found".to_string()))?;
+        if !conv.member_ids.contains(&user_id) {
+            return Err(AppError::Forbidden(
+                "Not a member of this conversation".to_string(),
+            ));
+        }
+        let mut acks: Vec<shared_protocol::messaging::UrgentMessageAckDto> = db
+            .message_acks
+            .iter()
+            .filter(|((mid, _), _)| *mid == message_id)
+            .map(|((mid, uid), acked_at)| {
+                let full_name = db
+                    .users
+                    .get(uid)
+                    .map(|u| u.full_name.clone())
+                    .unwrap_or_else(|| "Nhân viên".to_string());
+                shared_protocol::messaging::UrgentMessageAckDto {
+                    message_id: *mid,
+                    user_id: *uid,
+                    full_name,
+                    acked_at: *acked_at,
+                }
+            })
+            .collect();
+        acks.sort_by_key(|a| a.acked_at);
+        Ok(acks)
     }
 
     pub async fn search_messages(
@@ -2275,17 +2455,8 @@ impl MemoryStore {
         default_object_key: &str,
     ) -> (bool, String, String) {
         let mut db = self.inner.write().await;
-        let existing = db
-            .attachments
-            .values()
-            .find(|a| a.sha256 == sha256 && matches!(a.scan_status.as_str(), "clean" | "skipped"))
-            .map(|a| (a.object_key.clone(), a.scan_status.clone(), a.data.clone()));
-
-        let (dedup, obj_key, status, existing_data) = match existing {
-            Some((k, s, d)) => (true, k, s, d),
-            None => (false, default_object_key.to_string(), "pending".to_string(), None),
-        };
-
+        // Security: never link an existing object_key during init; deduplication
+        // is performed only after upload proves possession of the full file bytes.
         db.attachments.insert(
             id,
             StoredAttachment {
@@ -2295,14 +2466,47 @@ impl MemoryStore {
                 mime_type: mime_type.to_string(),
                 size_bytes,
                 sha256: sha256.to_string(),
-                object_key: obj_key.clone(),
-                scan_status: status.clone(),
-                data: existing_data,
+                object_key: default_object_key.to_string(),
+                scan_status: "pending".to_string(),
+                data: None,
                 message_id: None,
                 conversation_id: None,
             },
         );
-        (dedup, obj_key, status)
+        (false, default_object_key.to_string(), "pending".to_string())
+    }
+
+    pub async fn find_verified_attachment_by_sha256(
+        &self,
+        exclude_id: Uuid,
+        sha256: &str,
+    ) -> Option<(String, String)> {
+        let db = self.inner.read().await;
+        db.attachments
+            .values()
+            .find(|a| {
+                a.id != exclude_id
+                    && a.sha256 == sha256
+                    && matches!(a.scan_status.as_str(), "clean" | "skipped")
+            })
+            .map(|a| (a.object_key.clone(), a.scan_status.clone()))
+    }
+
+    pub async fn link_dedup_attachment(
+        &self,
+        id: Uuid,
+        object_key: &str,
+        scan_status: &str,
+    ) {
+        let mut db = self.inner.write().await;
+        let existing_bytes = db.object_blobs.get(object_key).cloned();
+        if let Some(a) = db.attachments.get_mut(&id) {
+            a.object_key = object_key.to_string();
+            a.scan_status = scan_status.to_string();
+            if existing_bytes.is_some() {
+                a.data = existing_bytes;
+            }
+        }
     }
 
     pub async fn get_attachment_meta(
@@ -2517,7 +2721,7 @@ impl MemoryStore {
             .filter(|f| f.owner_id == owner_id)
             .map(Self::folder_to_dto)
             .collect();
-        folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        folders.sort_by_key(|a| a.name.to_lowercase());
 
         let norm_q = query
             .map(str::trim)
@@ -2533,7 +2737,7 @@ impl MemoryStore {
             })
             .map(Self::document_to_dto)
             .collect();
-        documents.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        documents.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         (quota, folders, documents)
     }
 

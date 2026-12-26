@@ -3,12 +3,14 @@ use hospital_chat_server::{
     config::AppConfig,
     infra::{ClamAvClient, InfraContext, MinioClient, ValkeyClient},
     logging::init_logging,
+    modules::gc,
     state::{AppState, SecurityContext},
-    store::{MemoryStore, bootstrap_postgres_if_empty},
+    store::{DataStore, MemoryStore, bootstrap_postgres_if_empty},
 };
 use sqlx::postgres::PgPoolOptions;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,7 +24,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(url) => {
             tracing::info!("connecting to PostgreSQL");
             let pool = PgPoolOptions::new()
-                .max_connections(25)
+                .max_connections(config.db_max_connections)
+                .acquire_timeout(Duration::from_secs(10))
                 .connect(url)
                 .await?;
             sqlx::migrate!("./migrations").run(&pool).await?;
@@ -112,6 +115,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     state = state.with_infra(infra);
 
+    let (gc_stop_tx, gc_stop_rx) = tokio::sync::watch::channel(false);
+    gc::spawn_gc_task(state.clone(), gc_stop_rx);
+
+    let shutdown_state = state.clone();
+    let pool_to_close = match &state.store {
+        DataStore::Postgres(pool) => Some(pool.clone()),
+        DataStore::Memory(_) => None,
+    };
+
     let addr: SocketAddr = config.bind_addr.parse()?;
     let app = build_router(state);
 
@@ -121,6 +133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         log_dir = ?config.log_dir,
         log_format = %config.log_format,
         log_retention_days = config.log_retention_days,
+        db_max_connections = config.db_max_connections,
+        gc_interval_seconds = config.gc_interval_seconds,
         "hospital-chat-server listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -128,7 +142,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracing::info!("shutdown signal received; stopping GC and disconnecting WebSockets");
+        let _ = gc_stop_tx.send(true);
+        shutdown_state.hub.shutdown_all().await;
+    })
     .await?;
 
+    if let Some(pool) = pool_to_close {
+        pool.close().await;
+    }
+
+    tracing::info!("hospital-chat-server shut down cleanly");
     Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }

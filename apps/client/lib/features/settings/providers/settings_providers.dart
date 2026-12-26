@@ -374,20 +374,21 @@ class SettingsController extends Notifier<AppSettings> {
 
   Future<void> setQuickLockPin({required bool enabled, String? pin}) async {
     final prefs = ref.read(appPreferencesProvider);
-    final nextPin = pin != null ? pin.trim() : state.quickLockPin;
     await prefs.setQuickLockPinEnabled(enabled);
+    var storedPin = state.quickLockPin;
     if (pin != null) {
-      await prefs.setQuickLockPin(nextPin);
+      await prefs.setQuickLockPin(pin);
+      storedPin = prefs.quickLockPin;
     }
     if (!ref.mounted) return;
-    state = state.copyWith(quickLockPinEnabled: enabled, quickLockPin: nextPin);
+    state = state.copyWith(quickLockPinEnabled: enabled, quickLockPin: storedPin);
   }
 
   bool verifyQuickLockPin(String input) {
     if (!state.quickLockPinEnabled || state.quickLockPin.isEmpty) {
       return true;
     }
-    return input.trim() == state.quickLockPin;
+    return ref.read(appPreferencesProvider).verifyQuickLockPin(input);
   }
 
   Future<void> setWipeLocalDataOnShiftLogout(bool value) async {

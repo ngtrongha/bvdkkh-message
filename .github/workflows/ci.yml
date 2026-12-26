@@ -10,6 +10,22 @@ jobs:
   rust:
     name: Rust Workspace (check, test, clippy)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: bvdkkh
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: bvdkkh_chat_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U bvdkkh -d bvdkkh_chat_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgres://bvdkkh:ci_test_password@127.0.0.1:5432/bvdkkh_chat_test
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

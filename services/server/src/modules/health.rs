@@ -1,7 +1,35 @@
+use crate::security::RequireAdmin;
 use crate::state::AppState;
 use crate::store::DataStore;
 use axum::{Json, extract::State};
 use serde::Serialize;
+
+#[derive(Serialize)]
+pub struct ServerMetricsResponse {
+    pub online_users: usize,
+    pub connected_ws: usize,
+    pub db_pool_size: u32,
+    pub db_pool_idle: usize,
+    pub uptime_seconds: u64,
+}
+
+pub async fn admin_metrics(
+    State(state): State<AppState>,
+    RequireAdmin(_claims): RequireAdmin,
+) -> Json<ServerMetricsResponse> {
+    let (online_users, connected_ws) = state.hub.connection_stats().await;
+    let (db_pool_size, db_pool_idle) = match &state.store {
+        DataStore::Postgres(pool) => (pool.size(), pool.num_idle()),
+        DataStore::Memory(_) => (0, 0),
+    };
+    Json(ServerMetricsResponse {
+        online_users,
+        connected_ws,
+        db_pool_size,
+        db_pool_idle,
+        uptime_seconds: state.started_at.elapsed().as_secs(),
+    })
+}
 
 #[derive(Serialize)]
 pub struct HealthComponents {

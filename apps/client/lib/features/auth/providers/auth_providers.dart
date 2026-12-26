@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 
 import '../../../core/services/app_storage_paths.dart';
@@ -41,9 +43,15 @@ final initialAuthSessionProvider = Provider<AuthSession?>((ref) => null);
 
 class AuthController extends Notifier<AuthSession> {
   String? _hydratedRestoredAccessToken;
+  Completer<String?>? _refreshInFlight;
+  Timer? _tokenRefreshTimer;
 
   @override
   AuthSession build() {
+    ref.onDispose(() {
+      _tokenRefreshTimer?.cancel();
+      _tokenRefreshTimer = null;
+    });
     final initial = ref.watch(initialAuthSessionProvider);
     if (initial != null && initial.isAuthenticated) {
       if (initial.isLiveServerMode &&
@@ -67,6 +75,82 @@ class AuthController extends Notifier<AuthSession> {
     return const AuthSession(user: null, isLocked: false);
   }
 
+  void _scheduleTokenRefresh({int ttlSeconds = 900}) {
+    _tokenRefreshTimer?.cancel();
+    final intervalSeconds = (ttlSeconds - 120).clamp(60, 720);
+    _tokenRefreshTimer = Timer.periodic(
+      Duration(seconds: intervalSeconds),
+      (_) {
+        if (!ref.mounted || !state.isLiveServerMode) {
+          _tokenRefreshTimer?.cancel();
+          _tokenRefreshTimer = null;
+          return;
+        }
+        refreshAccessTokenSingleFlight();
+      },
+    );
+  }
+
+  /// Refreshes the live access token using a single-flight lock so concurrent
+  /// HTTP 401 responses or WS reconnects only trigger one refresh rotation.
+  Future<String?> refreshAccessTokenSingleFlight() async {
+    final existing = _refreshInFlight;
+    if (existing != null) {
+      return existing.future;
+    }
+    final prefs = ref.read(appPreferencesProvider);
+    final savedRefresh = prefs.savedRefreshToken;
+    if (savedRefresh.isEmpty) {
+      return null;
+    }
+
+    final completer = Completer<String?>();
+    _refreshInFlight = completer;
+    try {
+      final api = ref.read(hospitalApiClientProvider);
+      final tokens = await api.refreshToken(
+        baseUrl: prefs.lanServerUrl,
+        deviceId: prefs.getOrCreateDeviceId(),
+        refreshToken: savedRefresh,
+      );
+      if (!ref.mounted) {
+        completer.complete(null);
+        return null;
+      }
+      final nextUser = state.user ?? _staffFromAuthPayload(tokens);
+      state = AuthSession(
+        user: nextUser,
+        accessToken: tokens.accessToken,
+        isLiveServerMode: true,
+        isLocked: state.isLocked,
+      );
+      if (prefs.keepSignedIn) {
+        await prefs.saveAuthSession(
+          user: nextUser,
+          isLiveServerMode: true,
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken,
+        );
+      }
+      await ref.read(rustCoreServiceProvider).wsUpdateToken(tokens.accessToken);
+      completer.complete(tokens.accessToken);
+      return tokens.accessToken;
+    } on HospitalApiException catch (err) {
+      if (err.statusCode == 401 || err.statusCode == 403) {
+        if (ref.mounted) {
+          await signOutForShiftChange();
+        }
+      }
+      completer.complete(null);
+      return null;
+    } catch (_) {
+      completer.complete(null);
+      return null;
+    } finally {
+      _refreshInFlight = null;
+    }
+  }
+
   void _wireRealtimeCallbacks(
     RealtimeSyncService sync,
     HospitalApiClient api,
@@ -78,6 +162,11 @@ class AuthController extends Notifier<AuthSession> {
         signOutForShiftChange();
       }
     };
+    sync.activeConversationIdProvider = () =>
+        ref.mounted ? ref.read(selectedConversationIdProvider) : null;
+    sync.currentUserIdProvider = () => ref.mounted ? state.user?.id : null;
+    sync.onWsUnauthorizedRefresh = refreshAccessTokenSingleFlight;
+    api.onTokenExpiredRefresh = refreshAccessTokenSingleFlight;
     sync.onRefreshConversationsRequested = () async {
       if (!ref.mounted) return;
       await ref
@@ -143,6 +232,10 @@ class AuthController extends Notifier<AuthSession> {
     sync.onCallSignal = (payload) {
       if (!ref.mounted) return;
       ref.read(callControllerProvider.notifier).handleRemoteCallSignal(payload);
+    };
+    sync.onUrgentMessageAcked = (messageId, userId, _) {
+      if (!ref.mounted) return;
+      ref.read(urgentMessageAcksProvider.notifier).recordAck(messageId, userId);
     };
   }
 
@@ -216,7 +309,15 @@ class AuthController extends Notifier<AuthSession> {
       await ref.read(callHistoryProvider.notifier).refreshFromServer();
     } catch (_) {}
 
-    await sync.connect(baseUrl: baseUrl, accessToken: accessToken);
+    final prefs = ref.read(appPreferencesProvider);
+    final pinnedCa = await prefs.loadPinnedCaPem();
+    api.pinnedCaPem = pinnedCa;
+    await sync.connect(
+      baseUrl: baseUrl,
+      accessToken: accessToken,
+      pinnedCaPem: pinnedCa,
+    );
+    _scheduleTokenRefresh();
     await ref.read(desktopNotificationServiceProvider).initialize();
   }
 
@@ -754,9 +855,12 @@ class AuthController extends Notifier<AuthSession> {
   }
 
   Future<void> signOutForShiftChange() async {
+    _tokenRefreshTimer?.cancel();
+    _tokenRefreshTimer = null;
     final token = state.accessToken;
     final isLive = state.isLiveServerMode;
     final prefs = ref.read(appPreferencesProvider);
+    ref.read(hospitalApiClientProvider).onTokenExpiredRefresh = null;
     if (isLive && token != null) {
       try {
         await ref
@@ -787,7 +891,9 @@ final authControllerProvider = NotifierProvider<AuthController, AuthSession>(
 );
 
 final hospitalApiClientProvider = Provider<HospitalApiClient>((ref) {
-  return HospitalApiClient(rustCore: ref.watch(rustCoreServiceProvider));
+  final api = HospitalApiClient(rustCore: ref.watch(rustCoreServiceProvider));
+  api.pinnedCaPem = ref.watch(appPreferencesProvider).cachedPinnedCaPem;
+  return api;
 });
 
 final realtimeSyncServiceProvider = Provider<RealtimeSyncService>((ref) {

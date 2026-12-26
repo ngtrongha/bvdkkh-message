@@ -112,13 +112,92 @@ pub async fn lan_http_request(
     })
 }
 
+/// Verifies a detached Ed25519 signature (used for signed LAN release manifests).
+#[frb(sync)]
+pub fn verify_ed25519_signature(
+    public_key_b64: String,
+    message: Vec<u8>,
+    signature_b64: String,
+) -> bool {
+    use base64::{Engine as _, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let decode_flex = |s: &str| -> Option<Vec<u8>> {
+        let t = s.trim();
+        URL_SAFE_NO_PAD
+            .decode(t)
+            .or_else(|_| STANDARD.decode(t))
+            .ok()
+    };
+
+    let Some(pk_bytes) = decode_flex(&public_key_b64) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+
+    let Some(sig_bytes) = decode_flex(&signature_b64) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let signature = Signature::from_bytes(&sig_arr);
+    verifying_key.verify(&message, &signature).is_ok()
+}
+
+/// Uploads a local file directly as a raw binary body to the hospital LAN server.
+pub async fn lan_http_upload_file(
+    method: String,
+    url: String,
+    file_path: String,
+    content_type: String,
+    bearer_token: Option<String>,
+    pinned_ca_pem: Option<Vec<u8>>,
+) -> Result<LanHttpResponseDto, String> {
+    let resp = http_client::execute_lan_http_upload_file(
+        &method,
+        &url,
+        &file_path,
+        &content_type,
+        bearer_token.as_deref(),
+        pinned_ca_pem.as_deref(),
+    )
+    .await?;
+    Ok(LanHttpResponseDto {
+        status_code: resp.status_code,
+        body: resp.body,
+    })
+}
+
+/// Downloads a LAN server file directly to disk without Base64 RAM overhead.
+pub async fn lan_http_download_file(
+    url: String,
+    dest_path: String,
+    bearer_token: Option<String>,
+    pinned_ca_pem: Option<Vec<u8>>,
+) -> Result<u16, String> {
+    http_client::execute_lan_http_download_file(
+        &url,
+        &dest_path,
+        bearer_token.as_deref(),
+        pinned_ca_pem.as_deref(),
+    )
+    .await
+}
+
 /// Connects to the hospital WebSocket gateway and streams JSON events to Dart.
 pub async fn connect_ws_stream(
     ws_url: String,
     bearer_token: String,
+    pinned_ca_pem: Option<Vec<u8>>,
     sink: StreamSink<String>,
 ) -> Result<(), String> {
-    ws_client::start_ws_loop(ws_url, bearer_token, move |event_json| {
+    ws_client::start_ws_loop(ws_url, bearer_token, pinned_ca_pem, move |event_json| {
         sink.add(event_json).is_ok()
     })
     .await
@@ -127,6 +206,11 @@ pub async fn connect_ws_stream(
 /// Sends a JSON `ClientWsEvent` over the active WebSocket connection.
 pub async fn ws_send_event(event_json: String) -> Result<(), String> {
     ws_client::send_ws_text(event_json).await
+}
+
+/// Updates the Bearer token used for subsequent WebSocket reconnect handshakes.
+pub async fn ws_update_token(bearer_token: String) {
+    ws_client::update_ws_token(bearer_token).await;
 }
 
 /// Closes the active WebSocket connection gracefully.

@@ -6,7 +6,11 @@ use axum::{
     response::IntoResponse,
     routing::{head, put},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use hmac::{Hmac, Mac};
 use hospital_chat_server::{
     build_router,
     config::AppConfig,
@@ -24,6 +28,23 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tower::ServiceExt;
 use uuid::Uuid;
+
+fn sign_webhook_jwt(api_key: &str, api_secret: &str, raw_body: &[u8]) -> String {
+    type HmacSha256 = Hmac<Sha256>;
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+    let body_sha = STANDARD.encode(Sha256::digest(raw_body));
+    let claims = serde_json::json!({
+        "iss": api_key,
+        "exp": chrono::Utc::now().timestamp() + 300,
+        "sha256": body_sha,
+    });
+    let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+    let signing_input = format!("{header}.{payload}");
+    let mut mac = HmacSha256::new_from_slice(api_secret.as_bytes()).unwrap();
+    mac.update(signing_input.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    format!("{signing_input}.{sig}")
+}
 
 async fn json_call(
     app: &axum::Router,
@@ -312,8 +333,8 @@ async fn minio_clamav_turn_call_history_health_and_rate_limit_flow() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(dl_json["content_base64"], STANDARD.encode(&pdf_bytes));
 
-    // Second init with same SHA-256 deduplicates
-    let (st, dedup_json) = json_call(
+    // Second init with same SHA-256 must NOT pre-link before possession proof
+    let (st, dedup_init) = json_call(
         &app,
         "POST",
         "/api/v1/media/init",
@@ -327,7 +348,35 @@ async fn minio_clamav_turn_call_history_health_and_rate_limit_flow() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(dedup_json["deduplicated"], true);
+    assert_eq!(dedup_init["deduplicated"], false);
+    assert_eq!(dedup_init["scan_status"], "pending");
+    let copy_att_id = dedup_init["attachment_id"].as_str().unwrap();
+
+    // Download before uploading bytes must NOT leak the existing object
+    let (pre_dl_st, _) = json_call(
+        &app,
+        "GET",
+        &format!("/api/v1/media/{copy_att_id}/download"),
+        Some(&admin.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(pre_dl_st, StatusCode::NOT_FOUND);
+
+    // After uploading verified bytes, server deduplicates to the existing object_key
+    let (dedup_up_st, dedup_up_json) = json_call(
+        &app,
+        "PUT",
+        &format!("/api/v1/media/{copy_att_id}/upload"),
+        Some(&admin.access_token),
+        Some(serde_json::json!({
+            "content_base64": STANDARD.encode(&pdf_bytes)
+        })),
+    )
+    .await;
+    assert_eq!(dedup_up_st, StatusCode::OK);
+    assert_eq!(dedup_up_json["object_key"], up_json["object_key"]);
+    assert_eq!(dedup_up_json["scan_status"], "clean");
 
     // 5. Call token returns TURN ICE servers, logs call session & webhook updates status
     let (_, convs) = json_call(
@@ -354,18 +403,54 @@ async fn minio_clamav_turn_call_history_health_and_rate_limit_flow() {
     assert!(!call_json["ice_servers"].as_array().unwrap().is_empty());
     let room_name = call_json["room_name"].as_str().unwrap();
 
-    let (st, _) = json_call(
+    // Non-member call token must be rejected (IDOR guard)
+    let (idor_st, _) = json_call(
+        &app,
+        "POST",
+        "/api/v1/calls/token",
+        Some(&admin.access_token),
+        Some(serde_json::json!({
+            "conversation_id": Uuid::now_v7(),
+            "media_type": "video"
+        })),
+    )
+    .await;
+    assert_eq!(idor_st, StatusCode::FORBIDDEN);
+
+    let webhook_body = serde_json::json!({
+        "event": "room_finished",
+        "room": { "name": room_name }
+    });
+    let webhook_bytes = serde_json::to_vec(&webhook_body).unwrap();
+
+    // Unsigned webhook must be rejected with 401
+    let (unsigned_st, _) = json_call(
         &app,
         "POST",
         "/api/v1/calls/livekit-webhook",
         None,
-        Some(serde_json::json!({
-            "event": "room_finished",
-            "room": { "name": room_name }
-        })),
+        Some(webhook_body.clone()),
     )
     .await;
-    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unsigned_st, StatusCode::UNAUTHORIZED);
+
+    // Validly signed LiveKit webhook succeeds
+    let webhook_jwt =
+        sign_webhook_jwt("lkkey", "lksecret_32_bytes_minimum_length_123", &webhook_bytes);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/calls/livekit-webhook")
+                .header("authorization", format!("Bearer {webhook_jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(webhook_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 
     let (st, hist) = json_call(
         &app,
@@ -1038,4 +1123,156 @@ async fn group_conversation_members_add_list_remove_and_direct_guard() {
     )
     .await;
     assert_eq!(st_dm_add, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn streaming_upload_download_urgent_ack_pagination_and_metrics() {
+    let config = AppConfig::default();
+    let security = SecurityContext::from_config(&config).unwrap();
+    let mem = MemoryStore::new();
+    mem.seed_dev_defaults(&security.envelope).await.unwrap();
+    let app = build_router(AppState::new_memory(config, mem, security));
+
+    let (_, admin_json) = json_call(
+        &app,
+        "POST",
+        "/api/v1/auth/login",
+        None,
+        Some(serde_json::json!({
+            "employee_code": "ADMIN001",
+            "password": "Admin#2026!",
+            "device": {
+                "device_id": Uuid::now_v7(),
+                "machine_name": "TEST-STREAM",
+                "os_platform": "windows",
+                "app_version": "0.3.0"
+            }
+        })),
+    )
+    .await;
+    let admin: AuthResponse = serde_json::from_value(admin_json).unwrap();
+
+    // 1. Raw binary upload & stream download
+    let pdf = b"%PDF-1.7\nStreaming binary test content".to_vec();
+    let sha = hex::encode(Sha256::digest(&pdf));
+    let (st, init_json) = json_call(
+        &app,
+        "POST",
+        "/api/v1/media/init",
+        Some(&admin.access_token),
+        Some(serde_json::json!({
+            "filename": "stream.pdf",
+            "size_bytes": pdf.len(),
+            "sha256": sha,
+            "header_base64": STANDARD.encode(&pdf[..16])
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let att_id = init_json["attachment_id"].as_str().unwrap();
+
+    let raw_up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/media/{att_id}/upload-raw"))
+                .header("authorization", format!("Bearer {}", admin.access_token))
+                .header("content-type", "application/pdf")
+                .body(Body::from(pdf.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_up.status(), StatusCode::OK);
+
+    let stream_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/v1/media/{att_id}/stream"))
+                .header("authorization", format!("Bearer {}", admin.access_token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stream_resp.status(), StatusCode::OK);
+    let streamed_bytes = stream_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(streamed_bytes.as_ref(), pdf.as_slice());
+
+    // 2. before_seq_id pagination & urgent ack
+    let (_, convs) = json_call(
+        &app,
+        "GET",
+        "/api/v1/conversations",
+        Some(&admin.access_token),
+        None,
+    )
+    .await;
+    let conv_id = convs[0]["id"].as_str().unwrap();
+    let mut msg_ids = Vec::new();
+    for i in 0..4 {
+        let (ms, mj) = json_call(
+            &app,
+            "POST",
+            &format!("/api/v1/conversations/{conv_id}/messages"),
+            Some(&admin.access_token),
+            Some(serde_json::json!({
+                "client_msg_id": Uuid::now_v7(),
+                "kind": if i == 3 { "urgent_alert" } else { "text" },
+                "body": format!("Tin nhan so {i}"),
+                "is_urgent": i == 3
+            })),
+        )
+        .await;
+        assert_eq!(ms, StatusCode::OK);
+        msg_ids.push((mj["id"].as_str().unwrap().to_string(), mj["seq_id"].as_i64().unwrap()));
+    }
+    let last_seq = msg_ids.last().unwrap().1;
+    let (pag_st, older) = json_call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{conv_id}/messages?before_seq_id={last_seq}&limit=2"),
+        Some(&admin.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(pag_st, StatusCode::OK);
+    assert_eq!(older.as_array().unwrap().len(), 2);
+
+    let urgent_id = &msg_ids.last().unwrap().0;
+    let (ack_st, _) = json_call(
+        &app,
+        "POST",
+        &format!("/api/v1/conversations/{conv_id}/messages/{urgent_id}/ack"),
+        Some(&admin.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(ack_st, StatusCode::OK);
+    let (acks_st, acks) = json_call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{conv_id}/messages/{urgent_id}/acks"),
+        Some(&admin.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(acks_st, StatusCode::OK);
+    assert_eq!(acks.as_array().unwrap().len(), 1);
+
+    // 3. Admin metrics endpoint works
+    let (met_st, met) = json_call(
+        &app,
+        "GET",
+        "/api/v1/health/metrics",
+        Some(&admin.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(met_st, StatusCode::OK);
+    assert!(met["uptime_seconds"].is_number());
+    assert!(met["online_users"].is_number());
 }

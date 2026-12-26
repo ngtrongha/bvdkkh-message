@@ -57,19 +57,31 @@ pub fn extract_request_id(headers: &HeaderMap) -> String {
     Uuid::now_v7().to_string()
 }
 
+pub fn is_trusted_proxy(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
 pub fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<String> {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        for part in xff.split(',') {
-            let candidate = part.trim();
+    let trust_proxy_headers = peer_ip.is_none_or(is_trusted_proxy);
+    if trust_proxy_headers {
+        // Prefer X-Real-IP written directly by Caddy from {remote_host}.
+        if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            let candidate = real_ip.trim();
             if let Ok(ip) = candidate.parse::<IpAddr>() {
                 return Some(ip.to_string());
             }
         }
-    }
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let candidate = real_ip.trim();
-        if let Ok(ip) = candidate.parse::<IpAddr>() {
-            return Some(ip.to_string());
+        // Fallback to the rightmost valid X-Forwarded-For entry (proxy-appended).
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            for part in xff.split(',').rev() {
+                let candidate = part.trim();
+                if let Ok(ip) = candidate.parse::<IpAddr>() {
+                    return Some(ip.to_string());
+                }
+            }
         }
     }
     peer_ip.map(|ip| ip.to_string())
@@ -420,19 +432,29 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-forwarded-for",
-            HeaderValue::from_static("10.0.2.55, 172.18.0.1"),
+            HeaderValue::from_static("10.0.0.99, 10.0.2.55"),
         );
         headers.insert("x-real-ip", HeaderValue::from_static("10.0.2.99"));
+        // Trusted proxy prefers X-Real-IP written by Caddy over spoofable XFF prefix.
         assert_eq!(
             extract_client_ip(&headers, Some("127.0.0.1".parse().unwrap())).as_deref(),
+            Some("10.0.2.99")
+        );
+
+        let mut xff_only = HeaderMap::new();
+        xff_only.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("10.0.0.99, 10.0.2.55"),
+        );
+        assert_eq!(
+            extract_client_ip(&xff_only, Some("172.18.0.2".parse().unwrap())).as_deref(),
             Some("10.0.2.55")
         );
 
-        let mut only_real = HeaderMap::new();
-        only_real.insert("x-real-ip", HeaderValue::from_static("10.0.2.99"));
+        // Untrusted peer ignores forwarded headers entirely.
         assert_eq!(
-            extract_client_ip(&only_real, None).as_deref(),
-            Some("10.0.2.99")
+            extract_client_ip(&headers, Some("203.0.113.7".parse().unwrap())).as_deref(),
+            Some("203.0.113.7")
         );
 
         let mut invalid_xff = HeaderMap::new();

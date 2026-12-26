@@ -532,120 +532,137 @@ pub async fn verify_audit_chain(store: &DataStore) -> Result<AuditChainVerifyRes
                     .await
                     .map_err(|e| AppError::Internal(format!("count legacy audit logs failed: {e}")))?;
 
-            let rows = sqlx::query(
-                r#"
-                SELECT
-                    id, seq_no, actor_user_id, actor_device_id,
-                    host(actor_ip) AS actor_ip, request_id,
-                    category, severity, outcome, action, target_type, target_id,
-                    metadata::text AS metadata_json,
-                    trim(prev_hash) AS prev_hash,
-                    trim(entry_hash) AS entry_hash,
-                    created_at
-                FROM audit_logs
-                WHERE chain_version = 1
-                ORDER BY seq_no ASC
-                "#,
-            )
-            .fetch_all(pool)
-            .await
-            .map_err(|e| AppError::Internal(format!("read audit chain failed: {e}")))?;
-
             let mut expected_prev = GENESIS_HASH.to_string();
             let mut expected_seq: Option<i64> = None;
             let mut checked_count = 0i64;
             let mut latest_seq = 0i64;
             let mut latest_hash: Option<String> = None;
+            let mut cursor_seq = 0i64;
+            const PAGE_SIZE: i64 = 1000;
 
-            for r in rows {
-                let id: Uuid = r.get("id");
-                let seq_no: i64 = r.get("seq_no");
-                let actor_user_id: Option<Uuid> = r.get("actor_user_id");
-                let actor_device_id: Option<Uuid> = r.get("actor_device_id");
-                let actor_ip: Option<String> = r.get("actor_ip");
-                let request_id: Option<String> = r.get("request_id");
-                let category = AuditCategory::from_db_str(&r.get::<String, _>("category"));
-                let severity = AuditSeverity::from_db_str(&r.get::<String, _>("severity"));
-                let outcome = AuditOutcome::from_db_str(&r.get::<String, _>("outcome"));
-                let action: String = r.get("action");
-                let target_type: String = r.get("target_type");
-                let target_id: Option<Uuid> = r.get("target_id");
-                let metadata_raw: String = r.get("metadata_json");
-                let prev_hash: String = r.get("prev_hash");
-                let entry_hash: String = r.get("entry_hash");
-                let created_at: DateTime<Utc> = r.get("created_at");
+            loop {
+                let rows = sqlx::query(
+                    r#"
+                    SELECT
+                        id, seq_no, actor_user_id, actor_device_id,
+                        host(actor_ip) AS actor_ip, request_id,
+                        category, severity, outcome, action, target_type, target_id,
+                        metadata::text AS metadata_json,
+                        trim(prev_hash) AS prev_hash,
+                        trim(entry_hash) AS entry_hash,
+                        created_at
+                    FROM audit_logs
+                    WHERE chain_version = 1 AND seq_no > $1
+                    ORDER BY seq_no ASC
+                    LIMIT $2
+                    "#,
+                )
+                .bind(cursor_seq)
+                .bind(PAGE_SIZE)
+                .fetch_all(pool)
+                .await
+                .map_err(|e| AppError::Internal(format!("read audit chain failed: {e}")))?;
 
-                if let Some(exp_seq) = expected_seq
-                    && seq_no != exp_seq
-                {
-                    return Ok(AuditChainVerifyResponse {
-                        valid: false,
-                        checked_count,
-                        legacy_count,
-                        first_broken_seq: Some(seq_no),
-                        first_broken_id: Some(id),
-                        latest_seq,
-                        latest_hash,
-                        message: format!(
-                            "Phát hiện đứt gãy số thứ tự audit log tại seq #{seq_no} (kỳ vọng #{exp_seq})"
-                        ),
-                    });
+                if rows.is_empty() {
+                    break;
+                }
+                let batch_len = rows.len() as i64;
+
+                for r in rows {
+                    let id: Uuid = r.get("id");
+                    let seq_no: i64 = r.get("seq_no");
+                    cursor_seq = seq_no;
+                    let actor_user_id: Option<Uuid> = r.get("actor_user_id");
+                    let actor_device_id: Option<Uuid> = r.get("actor_device_id");
+                    let actor_ip: Option<String> = r.get("actor_ip");
+                    let request_id: Option<String> = r.get("request_id");
+                    let category = AuditCategory::from_db_str(&r.get::<String, _>("category"));
+                    let severity = AuditSeverity::from_db_str(&r.get::<String, _>("severity"));
+                    let outcome = AuditOutcome::from_db_str(&r.get::<String, _>("outcome"));
+                    let action: String = r.get("action");
+                    let target_type: String = r.get("target_type");
+                    let target_id: Option<Uuid> = r.get("target_id");
+                    let metadata_raw: String = r.get("metadata_json");
+                    let prev_hash: String = r.get("prev_hash");
+                    let entry_hash: String = r.get("entry_hash");
+                    let created_at: DateTime<Utc> = r.get("created_at");
+
+                    if let Some(exp_seq) = expected_seq
+                        && seq_no != exp_seq
+                    {
+                        return Ok(AuditChainVerifyResponse {
+                            valid: false,
+                            checked_count,
+                            legacy_count,
+                            first_broken_seq: Some(seq_no),
+                            first_broken_id: Some(id),
+                            latest_seq,
+                            latest_hash,
+                            message: format!(
+                                "Phát hiện đứt gãy số thứ tự audit log tại seq #{seq_no} (kỳ vọng #{exp_seq})"
+                            ),
+                        });
+                    }
+
+                    if prev_hash != expected_prev {
+                        return Ok(AuditChainVerifyResponse {
+                            valid: false,
+                            checked_count,
+                            legacy_count,
+                            first_broken_seq: Some(seq_no),
+                            first_broken_id: Some(id),
+                            latest_seq,
+                            latest_hash,
+                            message: format!(
+                                "Liên kết prev_hash không khớp tại seq #{seq_no}"
+                            ),
+                        });
+                    }
+
+                    let canonical_meta = canonicalize_metadata_str(&metadata_raw);
+                    let computed = compute_audit_entry_hash(
+                        seq_no,
+                        &prev_hash,
+                        id,
+                        created_at,
+                        actor_user_id,
+                        actor_device_id,
+                        actor_ip.as_deref(),
+                        &action,
+                        category,
+                        severity,
+                        outcome,
+                        &target_type,
+                        target_id,
+                        request_id.as_deref(),
+                        &canonical_meta,
+                    );
+
+                    if computed != entry_hash {
+                        return Ok(AuditChainVerifyResponse {
+                            valid: false,
+                            checked_count,
+                            legacy_count,
+                            first_broken_seq: Some(seq_no),
+                            first_broken_id: Some(id),
+                            latest_seq,
+                            latest_hash,
+                            message: format!(
+                                "Dữ liệu bị thay đổi hoặc hash không hợp lệ tại seq #{seq_no}"
+                            ),
+                        });
+                    }
+
+                    expected_prev = entry_hash.clone();
+                    expected_seq = Some(seq_no + 1);
+                    checked_count += 1;
+                    latest_seq = seq_no;
+                    latest_hash = Some(entry_hash);
                 }
 
-                if prev_hash != expected_prev {
-                    return Ok(AuditChainVerifyResponse {
-                        valid: false,
-                        checked_count,
-                        legacy_count,
-                        first_broken_seq: Some(seq_no),
-                        first_broken_id: Some(id),
-                        latest_seq,
-                        latest_hash,
-                        message: format!(
-                            "Liên kết prev_hash không khớp tại seq #{seq_no}"
-                        ),
-                    });
+                if batch_len < PAGE_SIZE {
+                    break;
                 }
-
-                let canonical_meta = canonicalize_metadata_str(&metadata_raw);
-                let computed = compute_audit_entry_hash(
-                    seq_no,
-                    &prev_hash,
-                    id,
-                    created_at,
-                    actor_user_id,
-                    actor_device_id,
-                    actor_ip.as_deref(),
-                    &action,
-                    category,
-                    severity,
-                    outcome,
-                    &target_type,
-                    target_id,
-                    request_id.as_deref(),
-                    &canonical_meta,
-                );
-
-                if computed != entry_hash {
-                    return Ok(AuditChainVerifyResponse {
-                        valid: false,
-                        checked_count,
-                        legacy_count,
-                        first_broken_seq: Some(seq_no),
-                        first_broken_id: Some(id),
-                        latest_seq,
-                        latest_hash,
-                        message: format!(
-                            "Dữ liệu bị thay đổi hoặc hash không hợp lệ tại seq #{seq_no}"
-                        ),
-                    });
-                }
-
-                expected_prev = entry_hash.clone();
-                expected_seq = Some(seq_no + 1);
-                checked_count += 1;
-                latest_seq = seq_no;
-                latest_hash = Some(entry_hash);
             }
 
             Ok(AuditChainVerifyResponse {

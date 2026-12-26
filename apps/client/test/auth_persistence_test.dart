@@ -75,10 +75,11 @@ void main() {
 
       expect(prefs.hasSavedSession, isTrue);
       expect(prefs.savedEmployeeCode, 'BS0012');
-      expect(prefs.savedPassword, 'Secret#2026');
+      // Passwords are never persisted to disk for healthcare security Level 1.
+      expect(prefs.savedPassword, isEmpty);
       expect(find.text('Khoa Cấp cứu — Trực 24/7'), findsWidgets);
 
-      // Sign out for shift change -> session cleared, credentials remain pre-filled
+      // Sign out for shift change -> session cleared, employee code remains pre-filled
       await tester.runAsync(() async {
         await container
             .read(authControllerProvider.notifier)
@@ -96,7 +97,7 @@ void main() {
         find.byKey(const Key('password_field')),
       );
       expect(codeField.controller?.text, 'BS0012');
-      expect(passField.controller?.text, 'Secret#2026');
+      expect(passField.controller?.text, isEmpty);
 
       // Clear saved credentials button removes them completely
       await tester.tap(find.byKey(const Key('clear_saved_credentials_btn')));
@@ -107,6 +108,13 @@ void main() {
       expect(prefs.savedPassword, isEmpty);
       expect(codeField.controller?.text, isEmpty);
       expect(passField.controller?.text, isEmpty);
+
+      // Quick-lock PIN is stored hashed with SHA-256 and device salt.
+      await prefs.setQuickLockPin('2468');
+      expect(prefs.quickLockPin, startsWith('sha256:'));
+      expect(prefs.quickLockPin.contains('2468'), isFalse);
+      expect(prefs.verifyQuickLockPin('2468'), isTrue);
+      expect(prefs.verifyQuickLockPin('1111'), isFalse);
     },
   );
 
