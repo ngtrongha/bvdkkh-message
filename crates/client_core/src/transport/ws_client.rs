@@ -63,6 +63,8 @@ where
     F: Fn(String) -> bool + Send + Sync + 'static,
 {
     stop_ws().await;
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let connector = build_pinned_ws_connector(pinned_ca_pem.as_deref())?;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();

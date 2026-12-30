@@ -626,6 +626,9 @@ class AppPreferences {
 
 /// In-memory preferences stub for unit/widget tests.
 class MemoryAppPreferences implements AppPreferences {
+  MemoryAppPreferences({Uint8List? pinnedCaPem})
+      : _cachedPinnedCaPem = pinnedCaPem;
+
   final Map<String, dynamic> _data = {};
 
   @override

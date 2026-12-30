@@ -74,9 +74,23 @@ class AppUpdaterService {
   final String _releaseSigningPublicKeyB64;
   final UpdateVerifySignatureFn? _verifySignature;
 
-  static HttpClient _createHttpClient(Uint8List? pinnedCaPem, Duration timeout) {
+  static bool _isPublicGithubHost(String host) {
+    final lower = host.toLowerCase();
+    return lower == 'github.com' ||
+        lower == 'api.github.com' ||
+        lower.endsWith('.github.com') ||
+        lower.endsWith('.githubusercontent.com');
+  }
+
+  static HttpClient _createHttpClient(
+    Uint8List? pinnedCaPem,
+    Duration timeout,
+    Uri uri,
+  ) {
     final SecurityContext? ctx;
-    if (pinnedCaPem != null && pinnedCaPem.isNotEmpty) {
+    if (pinnedCaPem != null &&
+        pinnedCaPem.isNotEmpty &&
+        !_isPublicGithubHost(uri.host)) {
       ctx = SecurityContext(withTrustedRoots: false)
         ..setTrustedCertificatesBytes(pinnedCaPem);
     } else {
@@ -98,7 +112,7 @@ class AppUpdaterService {
       Map<String, String>? headers,
       Duration timeout = const Duration(seconds: 15),
     }) async {
-      final client = _createHttpClient(pinnedCaPem, timeout);
+      final client = _createHttpClient(pinnedCaPem, timeout, uri);
       try {
         final request = await client.getUrl(uri).timeout(timeout);
         request.followRedirects = true;
@@ -123,7 +137,7 @@ class AppUpdaterService {
       void Function(int received, int total)? onProgress,
       Duration timeout = const Duration(seconds: 15),
     }) async {
-      final client = _createHttpClient(pinnedCaPem, timeout);
+      final client = _createHttpClient(pinnedCaPem, timeout, uri);
       try {
         final request = await client.getUrl(uri).timeout(timeout);
         request.followRedirects = true;

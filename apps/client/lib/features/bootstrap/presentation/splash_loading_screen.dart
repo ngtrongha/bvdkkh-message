@@ -283,11 +283,14 @@ class _HospitalBootstrapAppState extends State<HospitalBootstrapApp> {
     // Stage 5: Internal LAN health check
     steps[4] = steps[4].copyWith(state: BootstrapStepState.running);
     onProgress(0.90, steps, 'Đang kiểm tra kết nối ${prefs.lanServerUrl}...');
-    final api = HospitalApiClient(rustCore: rustCore);
+    final api = HospitalApiClient(rustCore: rustCore)
+      ..pinnedCaPem = prefs.cachedPinnedCaPem;
     final healthCheck =
         widget.checkServerHealth ??
         (String url, RustCoreService core) =>
-            HospitalApiClient(rustCore: core).checkHealth(url);
+            (HospitalApiClient(rustCore: core)
+                  ..pinnedCaPem = prefs.cachedPinnedCaPem)
+                .checkHealth(url);
     final serverHealthy = await healthCheck(
       prefs.lanServerUrl,
       rustCore,

@@ -132,9 +132,9 @@ class SettingsScreen extends HookConsumerWidget {
       healthChecking.value = true;
       healthStatus.value = null;
       final sw = Stopwatch()..start();
-      final report = await ref
-          .read(hospitalApiClientProvider)
-          .fetchServerHealth(url);
+      final api = ref.read(hospitalApiClientProvider);
+      api.pinnedCaPem ??= await prefs.loadPinnedCaPem();
+      final report = await api.fetchServerHealth(url);
       sw.stop();
       if (!context.mounted) return;
       healthChecking.value = false;
@@ -1337,7 +1337,7 @@ class SettingsScreen extends HookConsumerWidget {
                   controller: serverUrlController,
                   decoration: const InputDecoration(
                     labelText: 'Địa chỉ máy chủ API nội bộ (LAN)',
-                    hintText: 'http://10.0.2.251:8080',
+                    hintText: 'https://chat.bvdkkh.local',
                     prefixIcon: Icon(Icons.dns_outlined, size: 18),
                   ),
                 ),

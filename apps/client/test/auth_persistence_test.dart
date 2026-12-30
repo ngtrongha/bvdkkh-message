@@ -283,4 +283,134 @@ void main() {
       expect(prefs.hasSavedCredentials, isFalse);
     },
   );
+
+  testWidgets(
+    'bootstrap forwards pinned CA PEM to default health check client',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final db = AppDatabase.forTesting(NativeDatabase.memory());
+      addTearDown(db.close);
+      final caBytes = Uint8List.fromList('---TEST CA---'.codeUnits);
+      final prefs = MemoryAppPreferences(pinnedCaPem: caBytes);
+      final RustCoreService rustCore = _RecordingHealthRustCoreService();
+
+      await tester.pumpWidget(
+        HospitalBootstrapApp(
+          openPreferences: () async => prefs,
+          initRustCore: () async => rustCore,
+          openDatabase: () => db,
+          stepDelay: Duration.zero,
+          completionDelay: Duration.zero,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final recorder = rustCore as _RecordingHealthRustCoreService;
+      expect(recorder.lastPinnedCaPem, equals(caBytes));
+      expect(recorder.lastUrl, 'https://chat.bvdkkh.local/api/v1/health');
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(Duration.zero);
+    },
+  );
+}
+
+final class _RecordingHealthRustCoreService implements RustCoreService {
+  final DartFallbackRustCoreService _fallback =
+      const DartFallbackRustCoreService();
+  Uint8List? lastPinnedCaPem;
+  String? lastUrl;
+
+  @override
+  String ping() => _fallback.ping();
+
+  @override
+  String normalizeVietnameseForSearch(String input) =>
+      _fallback.normalizeVietnameseForSearch(input);
+
+  @override
+  Future<String> hashFileSha256(String filePath) =>
+      _fallback.hashFileSha256(filePath);
+
+  @override
+  Future<LanHttpResult> lanHttpRequest({
+    required String method,
+    required String url,
+    String? bearerToken,
+    String? bodyJson,
+    Uint8List? pinnedCaPem,
+  }) async {
+    lastUrl = url;
+    lastPinnedCaPem = pinnedCaPem;
+    return const LanHttpResult(
+      statusCode: 200,
+      body: '{"status":"ok","version":"0.4.0"}',
+    );
+  }
+
+  @override
+  bool verifyEd25519Signature({
+    required String publicKeyB64,
+    required List<int> message,
+    required String signatureB64,
+  }) => _fallback.verifyEd25519Signature(
+    publicKeyB64: publicKeyB64,
+    message: message,
+    signatureB64: signatureB64,
+  );
+
+  @override
+  Future<LanHttpResult> lanHttpUploadFile({
+    required String method,
+    required String url,
+    required String filePath,
+    required String contentType,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) => _fallback.lanHttpUploadFile(
+    method: method,
+    url: url,
+    filePath: filePath,
+    contentType: contentType,
+    bearerToken: bearerToken,
+    pinnedCaPem: pinnedCaPem,
+  );
+
+  @override
+  Future<int> lanHttpDownloadFile({
+    required String url,
+    required String destPath,
+    String? bearerToken,
+    Uint8List? pinnedCaPem,
+  }) => _fallback.lanHttpDownloadFile(
+    url: url,
+    destPath: destPath,
+    bearerToken: bearerToken,
+    pinnedCaPem: pinnedCaPem,
+  );
+
+  @override
+  Stream<String> connectWsStream({
+    required String wsUrl,
+    required String bearerToken,
+    Uint8List? pinnedCaPem,
+  }) => _fallback.connectWsStream(
+    wsUrl: wsUrl,
+    bearerToken: bearerToken,
+    pinnedCaPem: pinnedCaPem,
+  );
+
+  @override
+  Future<void> wsSendEvent(String eventJson) => _fallback.wsSendEvent(eventJson);
+
+  @override
+  Future<void> wsUpdateToken(String bearerToken) =>
+      _fallback.wsUpdateToken(bearerToken);
+
+  @override
+  Future<void> wsDisconnect() => _fallback.wsDisconnect();
 }

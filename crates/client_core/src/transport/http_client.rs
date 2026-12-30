@@ -14,6 +14,8 @@ pub struct LanHttpResponse {
 static CLIENT_POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
 
 pub(crate) fn pooled_http_client(pinned_ca_pem: Option<&[u8]>) -> Result<Client, String> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cache_key = match pinned_ca_pem {
         Some(pem) if !pem.is_empty() => hex::encode(Sha256::digest(pem)),
         _ => "default".to_string(),

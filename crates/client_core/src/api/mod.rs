@@ -26,6 +26,8 @@ pub struct LanHttpResponseDto {
 
 #[frb(init)]
 pub fn init_app() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
     flutter_rust_bridge::setup_default_user_utils();
 }
 

@@ -346,6 +346,7 @@ class AuthController extends Notifier<AuthSession> {
     await prefs.setKeepSignedIn(effectiveKeepSignedIn);
 
     final api = ref.read(hospitalApiClientProvider);
+    api.pinnedCaPem ??= await prefs.loadPinnedCaPem();
     final serverHealthy = await api.checkHealth(prefs.lanServerUrl);
 
     if (serverHealthy) {
@@ -468,6 +469,7 @@ class AuthController extends Notifier<AuthSession> {
     await prefs.setKeepSignedIn(effectiveKeepSignedIn);
 
     final api = ref.read(hospitalApiClientProvider);
+    api.pinnedCaPem ??= await prefs.loadPinnedCaPem();
     final serverHealthy = await api.checkHealth(prefs.lanServerUrl);
     if (serverHealthy) {
       try {
@@ -788,6 +790,7 @@ class AuthController extends Notifier<AuthSession> {
   Future<String?> tryReconnectLiveSession() async {
     final prefs = ref.read(appPreferencesProvider);
     final api = ref.read(hospitalApiClientProvider);
+    api.pinnedCaPem ??= await prefs.loadPinnedCaPem();
     final healthy = await api.checkHealth(prefs.lanServerUrl);
     if (!healthy) {
       return 'Máy chủ LAN (${prefs.lanServerUrl}) hiện chưa phản hồi.';

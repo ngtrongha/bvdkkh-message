@@ -49,8 +49,11 @@ class CallController extends Notifier<ActiveCallState> {
       return serverReturnedUrl;
     }
     if (lkUri.host == 'chat.bvdkkh.local' && apiUri.host != 'chat.bvdkkh.local') {
-      final scheme = apiUri.scheme == 'https' ? 'wss' : 'ws';
-      return '$scheme://${apiUri.host}:7880';
+      if (apiUri.scheme == 'https') {
+        final port = apiUri.hasPort ? ':${apiUri.port}' : '';
+        return 'wss://${apiUri.host}$port/livekit';
+      }
+      return 'ws://${apiUri.host}:7880';
     }
     return serverReturnedUrl;
   }

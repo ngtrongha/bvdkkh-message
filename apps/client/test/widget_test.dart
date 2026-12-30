@@ -519,6 +519,13 @@ void main() {
       ),
       'wss://chat.bvdkkh.local/livekit',
     );
+    expect(
+      CallController.resolveLiveKitUrl(
+        'wss://chat.bvdkkh.local/livekit',
+        'https://10.0.2.251',
+      ),
+      'wss://10.0.2.251/livekit',
+    );
   });
 }
 
